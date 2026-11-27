@@ -162,6 +162,10 @@ def validate(gguf: GGUFFile) -> None:
         # Both Prism encodings decode to the same explicit ternary rows. Their
         # different block widths are validated and decoded by GGUFFile.
         type_matches = info.type_name in ("PQ2_0", "PTQ1_0") if kind == "PQ2_0" else info.type_name == kind
+        # Prism's release stores the GDN A/B controls as F32; the artifact's BF16
+        # representation is exact for these values and text_sources casts them.
+        if kind == "BF16" and name.endswith(("ssm_alpha.weight", "ssm_beta.weight")):
+            type_matches = info.type_name in ("BF16", "F32")
         if info.shape != shape or not type_matches:
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
     end = max(info.offset + info.nbytes for info in gguf.tensors.values())
@@ -374,13 +378,16 @@ def text_sources(
             ("a_projection", "ssm_alpha.weight"),
             ("b_projection", "ssm_beta.weight"),
         ):
-            words = untile(gguf.read_bf16_words(g + tensor), 1)
-            direct[d + role] = array_source(
-                torch.from_numpy(np.ascontiguousarray(words.view(np.int16))).view(
+            if gguf.info(g + tensor).type_name == "F32":
+                values = torch.from_numpy(
+                    np.ascontiguousarray(untile(gguf.read_direct(g + tensor), 1))
+                ).to(torch.bfloat16)
+            else:
+                words = untile(gguf.read_bf16_words(g + tensor), 1)
+                values = torch.from_numpy(np.ascontiguousarray(words.view(np.int16))).view(
                     torch.bfloat16
-                ),
-                g + tensor,
-            )
+                )
+            direct[d + role] = array_source(values, g + tensor)
         ssm_a = untile(gguf.read_direct(g + "ssm_a"), 1).astype(np.float64)
         if not np.all(ssm_a < 0):
             raise ValueError(f"{g}ssm_a must be strictly negative (-exp(A_log))")

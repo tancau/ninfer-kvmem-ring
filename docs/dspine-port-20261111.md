@@ -31,8 +31,9 @@ Three ingredients, all now implemented:
 * **Serial last-write refinement** — top-16 exact-predecessor candidates produce a
   `[row, sender, candidate]` 16x16 transition table; `dspine_lattice_walk()` walks
   it (greedy or probabilistic) and publishes `candidate_ids` + `proposal_q` for the
-  existing sparse verifier. This requires `ProposalHead::Full` and an unrotated
-  output head; both are rejected at load time if violated.
+  existing sparse verifier. This requires `ProposalHead::Full`; a shortlist head
+  is rejected at load time. Hadamard-rotated output heads are supported by restoring
+  gathered candidate rows to the primal basis before refinement.
 
 ## 2. Conversion chain
 
@@ -51,6 +52,7 @@ kept as `[2,17,32,47,62]`.
 | `dspine_bridge.cu` | RMS divisor used `sqrt(sum + eps)`. | `sqrt(sum) + bridge.eps`, matching official `bridge.py`. |
 | `draft.cpp` | `propose_batch_impl()` republished `proposal_extents = k`, overriding the host's budget-capped extent. High acceptance then tripped `DFlash batch returned invalid row metadata`. | Copy `state.host_ingress.proposal_extents` instead. |
 | `config.cpp` / `draft.cpp` | Sparse frame could be read uninitialised with an optimised or rotated head; hardcoded `16` scattered around. | Load-time guards + `ops::kSparseSpeculativeCandidates`. |
+| `draft.cpp` | Bonsai 2.5's T2 output head is Hadamard-rotated, so the refinement's gathered head rows stayed in the stored basis and DSpine refused startup. | Gather candidate rows through `execution::embed_tokens(..., hadamard_signs, ...)`, restoring the primal basis before refinement. |
 | `kvmem_window.cpp` | With `--kvmem-budget 512` (8 pages) and an 8192-token DSpine ring, `core` demanded 8 recent pages plus sink/media, so `pressure_selection()` threw `mandatory pressure content exceeds the budget` and killed the worker. | Bound sink/media to `keep`, reserve `room = keep - core.size()` for recent pages, and clamp the retained floor to `keep * 64` tokens. |
 | `decode.cpp` | `logical_draft` had been widened to `is_masked_draft_backend()`, so DFlash/DSpine used logical `context_frontiers`/`draft_frontiers` while prefill and the attention kernel use **compact** positions. After a reselection, new features were appended at logical slot 1408 while attention only read compact slots 0..639: acceptance collapsed to `0.4%`. | Restore `logical_draft = (backend == DFlash2)`; DFlash/DSpine stay compact. |
 | `tools/multi_gpu_probe.cu` | Standalone target deliberately does not link `ninfer_core`, but `core/device.cu` calls `current_resident_memory()` → LNK2019. | Local stub returning an empty session (the truthful answer for a standalone tool). |

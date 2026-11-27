@@ -65,6 +65,31 @@ python -m tools.convert `
   Q4、selected-prefix bridge 保持 BF16（bridge 要按行 gather codebook）；
 - base recipe 用 `qwen3_5_dense_gguf`（旧的 `qwen3_8_27b_gguf` 转换器没有 dspine 支持）。
 
+## 3a. Bonsai 2.5 PQ2_0 / PTQ1_0
+
+Bonsai 2.5 的 text tower 使用旋转 ternary/PTQ1 权重，不能直接用上面的
+`qwen3_5_dense_gguf` recipe。使用 `tools/convert/recipes/bonsai25_dspine.py`：
+
+```powershell
+python -m tools.convert `
+  --model "<Qwen3.8-27B metadata>" `
+  --recipe tools/convert/recipes/bonsai25_dspine.py:configure `
+  --source "ternary=Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf" `
+  --source "vision=Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf" `
+  --source "dflash=Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf" `
+  --components text,vision,dflash `
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja `
+  --device cpu --rows-per-chunk 512 `
+  --name bonsai2.5-27b-dspine-pq2 `
+  --out bonsai2.5-27b-dspine-pq2.ninfer
+```
+
+PTQ1_0 版把目标文件换成 `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf`，recipe 入口换成
+`:configure_ptq1`。该 wrapper 先运行 Bonsai ternary recipe，再调用共享 companion
+importer，确保 DSpine 的 Q4_K 块和 context K/V alias 被正确写入。Vision 保留官方
+混合 Q4/Q5/Q6/Q8 表示。运行时必须使用 `--full-draft-head`；旋转输出头由
+`execution::embed_tokens` 恢复 primal basis 后供 refinement 使用。
+
 ## 4. 校验
 
 ```powershell

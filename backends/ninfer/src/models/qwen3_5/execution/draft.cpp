@@ -927,12 +927,8 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
                 throw std::logic_error("DSpine head_topk disagrees with the sparse acceptance frame");
             }
             // The refinement lattice scores each (sender, candidate) pair against a
-            // gathered output-head row. That gather is only exact in the primal basis,
-            // so a Hadamard-rotated head would need an inverse transform first.
-            if (rotated(state.execution.parameters.draft->output_head.hadamard_signs)) {
-                throw std::logic_error(
-                    "DSpine refinement does not support a Hadamard-rotated proposal head");
-            }
+            // gathered output-head row in the primal basis. Rotated Bonsai heads use
+            // the same embedding_rotated gather as token embeddings below.
             auto& table = dspine_refinement_table(state.execution.parameters,
                                                    state.execution.device.stream);
             if (table.owner != nullptr) { refinement = &table; }
@@ -973,9 +969,10 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
                 profile_add(p_top16);
                 Tensor head_rows =
                     state.execution.work.alloc(DType::BF16, {hidden, candidate_columns});
-                ops::embedding(candidate_ids.view({candidate_columns}),
-                               state.execution.parameters.draft->output_head.weight, head_rows,
-                               state.execution.device.stream);
+                embed_tokens(candidate_ids.view({candidate_columns}),
+                             state.execution.parameters.draft->output_head.weight,
+                             state.execution.parameters.draft->output_head.hadamard_signs,
+                             head_rows, state.execution.device.stream);
                 profile_add(p_gather);
                 Tensor message =
                     state.execution.work.alloc(DType::BF16, {rank, candidate_columns});
