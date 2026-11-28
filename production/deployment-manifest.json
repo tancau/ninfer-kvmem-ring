@@ -1,0 +1,126 @@
+{
+  "generated_at": "2026-11-28T18:53:50.312953+00:00",
+  "git_commit": "0cbfbd844f0142110213e38448f5c22684ff753b",
+  "config_sha256": "7271bbdd7e6955ae83f5bcf96cb7f5775c8609012873ffca7d942cc8de364f22",
+  "files": [
+    {
+      "path": "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\production\\dspine-production.json",
+      "bytes": 2270,
+      "sha256": "7271bbdd7e6955ae83f5bcf96cb7f5775c8609012873ffca7d942cc8de364f22"
+    },
+    {
+      "path": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86\\ninfer-serve.exe",
+      "bytes": 717692928,
+      "sha256": "aef5ee7f5a6414a01147f8f0c975bb6d13dc030073c7ceae1ff8c7ca4486a641"
+    },
+    {
+      "path": "I:\\Bonsai-Project\\Bonsai-App\\models\\dspine-composite\\bonsai2.5-27b-dspine-pq2.ninfer",
+      "bytes": 9188109824,
+      "sha256": "3f3e9ce72e78768e4347daa2aafe34a74b241a17e9e935de105d4df8f6cb2434"
+    },
+    {
+      "path": "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\profiles\\rtx3060-dspine.json",
+      "bytes": 14553,
+      "sha256": "f8c3365251a9fc150bf5fee2abe9b15bcc2f138b6fe52fbfaecfb3413b6baa2d"
+    },
+    {
+      "path": "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\production\\keepalive_proxy.py",
+      "bytes": 22598,
+      "sha256": "c72c2febbeb8480401c41d8eae16a635e2f62b34cc1abe32681c5fc7bd10bc64"
+    },
+    {
+      "path": "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\production\\production_supervisor.py",
+      "bytes": 24966,
+      "sha256": "c79201decc413f575881df79ae4be00d69a86e42b10646bfb45db9d14136cf3e"
+    }
+  ],
+  "engine": {
+    "exe": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86\\ninfer-serve.exe",
+    "model": "I:\\Bonsai-Project\\Bonsai-App\\models\\dspine-composite\\bonsai2.5-27b-dspine-pq2.ninfer",
+    "cwd": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86",
+    "host": "127.0.0.1",
+    "port": 8082,
+    "stats_port": 18092,
+    "startup_timeout_seconds": 120,
+    "args": [
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "8082",
+      "--model-id",
+      "bonsai2.5-27b",
+      "--max-context",
+      "262144",
+      "--max-concurrency",
+      "1",
+      "--prefill-chunk",
+      "256",
+      "--default-max-tokens",
+      "16384",
+      "--kvmem-budget",
+      "57344",
+      "--kvmem-gen-reserve",
+      "16384",
+      "--kvmem-host-mib",
+      "12288",
+      "--kvmem-sink-tokens",
+      "5120",
+      "--kvmem-recent-tokens",
+      "5120",
+      "--kvmem-sessions",
+      "1",
+      "--kv-dtype",
+      "rk4v4",
+      "--device-profile",
+      "auto",
+      "--device-profile-path",
+      "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\profiles\\rtx3060-dspine.json",
+      "--device",
+      "0",
+      "--spec",
+      "dflash",
+      "--draft-tokens",
+      "7",
+      "--full-draft-head",
+      "--ngram-draft-tokens",
+      "0",
+      "--vision",
+      "--vision-residency",
+      "resident",
+      "--vision-max-merged",
+      "1024",
+      "--default-thinking-budget",
+      "8192",
+      "--presence-penalty",
+      "0.8",
+      "--frequency-penalty",
+      "0.2",
+      "--kvmem-score-agg",
+      "max",
+      "--request-log-jsonl",
+      "I:\\Bonsai-Project\\Bonsai-App\\logs\\requests-8082-dspine.jsonl",
+      "--request-log-max-mib",
+      "512",
+      "--request-log-keep",
+      "4",
+      "--fast-prefill-kernel",
+      "--gdn-state-fp16",
+      "--stats-port",
+      "18092"
+    ]
+  },
+  "proxy": {
+    "script": "keepalive_proxy.py",
+    "listen_port": 8081,
+    "upstream_port": 8082,
+    "keepalive_seconds": 15,
+    "max_active": 8,
+    "log_jsonl": "I:\\Bonsai-Project\\Bonsai-App\\logs\\proxy-8081.jsonl",
+    "policy": {
+      "reasoning_effort": "low",
+      "thinking_budget_cap": 8192,
+      "presence_penalty": 0.8,
+      "frequency_penalty": 0.2
+    }
+  }
+}
