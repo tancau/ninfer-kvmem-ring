@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.log
+acceptance-results/
+evals/results/
+deployment-manifest-*.json
