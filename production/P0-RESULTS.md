@@ -44,6 +44,6 @@ Date: 2026-11-29
   - measured recovery improvement versus the initial run: **11.113 seconds / 15.0%**.
 - Checked config-switch regression: the previous stop-order bug was reproduced, then the fixed stop path removed the old supervisor and its replacement engine; ports **8081/8082/18092** had no listeners before the next start.
 - LAN portproxy entries after cleanup: **0**.
-- Post-fix proxy log at the time of writing: **59 completed requests, 57 policy rewrites, 0 request errors**. The 39 earlier errors were all from the pre-fix request-id bug and are retained for audit.
+- Final proxy log audit: **239 completed requests, all HTTP 200**, with **0 errors after 00:31:47**. The 39 retained `request_error` events all occurred in the first 20 seconds of the old proxy run and were caused by the pre-fix request-id bug.
 
 Raw evidence: `acceptance-results/p0-final-v2.json`, `acceptance-results/p0-final.json`, `acceptance-results/p0-draft5-smoke.json`, `acceptance-results/p0-ngram15-smoke.json`, `test_production_supervisor.py`, `Bonsai-App\logs\dspine-*.log`, and `Bonsai-App\run\dspine-production-status.json`.
