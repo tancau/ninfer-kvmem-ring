@@ -1,0 +1,60 @@
+{
+  "engine": {
+    "exe": "I:\\Bonsai-Project\\Bonsai-App\\engines\\ninfer-all-20261128\\package\\ninfer-windows-x64-cuda12.9-sm70-75-80-86-89-fffc5c73b170\\ninfer-serve.exe",
+    "model": "I:\\Bonsai-Project\\Bonsai-App\\models\\mtp-pq2\\Ternary-Bonsai-2.5-27B-PQ2_0-ninfer-v3.ninfer",
+    "cwd": "I:\\Bonsai-Project\\Bonsai-App\\engines\\ninfer-all-20261128\\package\\ninfer-windows-x64-cuda12.9-sm70-75-80-86-89-fffc5c73b170",
+    "host": "127.0.0.1",
+    "port": 8082,
+    "stats_port": 18092,
+    "startup_timeout_seconds": 120,
+    "args": [
+      "--host", "127.0.0.1",
+      "--port", "8082",
+      "--model-id", "bonsai2.5-27b",
+      "--max-context", "65536",
+      "--max-concurrency", "1",
+      "--prefill-chunk", "256",
+      "--default-max-tokens", "16384",
+      "--kv-capacity", "65536",
+      "--kv-dtype", "rk4v4",
+      "--device-profile", "auto",
+      "--device", "0",
+      "--spec", "mtp",
+      "--draft-tokens", "1",
+      "--invariant-attention",
+      "--ngram-draft-tokens", "0",
+      "--vision",
+      "--vision-residency", "overlay",
+      "--vision-max-merged", "1024",
+      "--default-thinking-budget", "8192",
+      "--presence-penalty", "0.8",
+      "--frequency-penalty", "0.2",
+      "--request-log-jsonl", "I:\\Bonsai-Project\\Bonsai-App\\logs\\requests-8082-dspine.jsonl",
+      "--request-log-max-mib", "512",
+      "--request-log-keep", "4",
+      "--fast-prefill-kernel",
+      "--gdn-state-fp16",
+      "--stats-port", "18092"
+    ]
+  },
+  "proxy": {
+    "script": "keepalive_proxy.py",
+    "listen_port": 8081,
+    "upstream_port": 8082,
+    "keepalive_seconds": 15,
+    "max_active": 8,
+    "log_jsonl": "I:\\Bonsai-Project\\Bonsai-App\\logs\\proxy-8081.jsonl",
+    "policy": {
+      "reasoning_effort": "low",
+      "thinking_budget_cap": 8192,
+      "presence_penalty": 0.8,
+      "frequency_penalty": 0.2
+    }
+  },
+  "paths": {
+    "log_dir": "I:\\Bonsai-Project\\Bonsai-App\\logs",
+    "pid_dir": "I:\\Bonsai-Project\\Bonsai-App\\run",
+    "status_file": "I:\\Bonsai-Project\\Bonsai-App\\run\\dspine-production-status.json"
+  },
+  "open_webui": false
+}

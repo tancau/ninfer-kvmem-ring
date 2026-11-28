@@ -41,4 +41,4 @@ Three 80K-token long-session scenarios:
 
 Raw evidence: `evals/results/baseline/`, `acceptance-results/rules-baseline-hard-*.json`, and `acceptance-results/perf-20261129-012615.json`.
 
-Follow-up candidate measurements and the final keep/reject decision are in `P1-TUNING.md`.
+Follow-up candidate measurements and the final keep/reject decision are in `P1-TUNING.md`. The later official MTP experiment is documented in `P2-MTP-EXPERIMENT.md`.

@@ -144,12 +144,10 @@ def process_identity(pid: int | None) -> ProcessIdentity | None:
 
 
 def find_supervisor_pids() -> list[int]:
-    script = str(Path(__file__).resolve()).replace("'", "''")
     command = (
         "Get-CimInstance Win32_Process | "
-        "Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*"
-        + script
-        + "* run --config *' } | Select-Object -ExpandProperty ProcessId"
+        "Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*production_supervisor.py* run --config *' } | "
+        "Select-Object -ExpandProperty ProcessId"
     )
     try:
         output = subprocess.check_output(
@@ -161,7 +159,16 @@ def find_supervisor_pids() -> list[int]:
         )
     except Exception as exc:
         raise RuntimeError("cannot enumerate production supervisor processes") from exc
-    return [int(line.strip()) for line in output.splitlines() if line.strip().isdigit()]
+    script = str(Path(__file__).resolve()).lower().replace("/", "\\")
+    pids: list[int] = []
+    for line in output.splitlines():
+        if not line.strip().isdigit():
+            continue
+        pid = int(line.strip())
+        identity = process_identity(pid)
+        if identity is not None and script in identity.command.lower().replace("/", "\\"):
+            pids.append(pid)
+    return pids
 
 
 def basename(path: str) -> str:
@@ -568,10 +575,11 @@ class Supervisor:
             return False
         if identity is None or basename(identity.image) != basename(sys.executable):
             return False
-        command = identity.command.lower()
+        command = identity.command.lower().replace("/", "\\")
+        config_path = str(self.config_path).lower().replace("/", "\\")
         return (
             "production_supervisor.py run --config" in command
-            and str(self.config_path).lower() in command
+            and config_path in command
         )
 
     def wait(self, timeout: float) -> int:

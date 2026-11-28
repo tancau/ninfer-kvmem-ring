@@ -92,6 +92,34 @@ class SupervisorStopTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cleanup reached"):
                 self.supervisor.run()
 
+    def test_status_verification_accepts_forward_slash_config_path(self) -> None:
+        self.supervisor.status_file.write_text(
+            json.dumps({"supervisor_pid": 100, "config_sha256": supervisor_module.config_hash(self.supervisor.config)}),
+            encoding="utf-8",
+        )
+        script = str(MODULE_PATH.resolve()).replace("\\", "/")
+        config = str(self.supervisor.config_path).replace("\\", "/")
+        identity = supervisor_module.ProcessIdentity(
+            100,
+            "C:\\Python314\\python.exe",
+            f"python.exe -u {script} run --config {config}",
+            1,
+        )
+        with patch.object(supervisor_module, "process_identity", return_value=identity):
+            self.assertTrue(self.supervisor._status_file_verified())
+
+    def test_supervisor_scan_filters_other_projects_and_accepts_forward_slashes(self) -> None:
+        script = str(MODULE_PATH.resolve()).replace("\\", "/")
+        identities = {
+            100: supervisor_module.ProcessIdentity(100, "python.exe", f"python.exe -u {script} run --config {script}", 1),
+            101: supervisor_module.ProcessIdentity(101, "python.exe", "python.exe -u C:/other/production_supervisor.py run --config C:/other/config.json", 1),
+        }
+        with (
+            patch.object(supervisor_module.subprocess, "check_output", return_value="100\n101\n"),
+            patch.object(supervisor_module, "process_identity", side_effect=lambda pid: identities.get(pid)),
+        ):
+            self.assertEqual(supervisor_module.find_supervisor_pids(), [100])
+
     def test_stops_supervisor_before_proxy_and_engine(self) -> None:
         alive, identity, stop_pid, port_open, find_supervisors = self.patches()
         with alive, identity, stop_pid, port_open, find_supervisors, patch.object(self.supervisor, "_publish") as publish:
