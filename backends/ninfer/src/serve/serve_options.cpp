@@ -420,6 +420,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --adaptive-mtp                each MTP round verifies 3..--draft-tokens\n"
            "                                drafts, the width the drafts' measured survival\n"
            "                                and round cost favor; greedy output is unchanged\n"
+           "  --adaptive-dspine            experimental eager DSpine: propose and verify\n"
+           "                                1..7 drafts after an 8-round fixed-7 warmup\n"
            "  --mtp-attention-window N      the MTP draft head attends to its first 64 keys\n"
            "                                and the newest N before its query, not the\n"
            "                                whole history; verification is unchanged\n"
@@ -1436,6 +1438,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
         if (arg == "--adaptive-mtp") {
             options.speculative.mtp_policy = MtpDraftPolicy::Adaptive;
+            continue;
+        }
+        if (arg == "--adaptive-dspine") {
+            options.speculative.adaptive_dspine = true;
             continue;
         }
         if (arg == "--mtp-attention-window") {

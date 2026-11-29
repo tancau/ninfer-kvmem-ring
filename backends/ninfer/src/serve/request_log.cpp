@@ -850,6 +850,7 @@ std::string format_server_start_json(
         {"speculative_backend",
          product::speculative_backend_name(engine_options.speculative.backend)},
         {"speculative_draft_window", engine_options.speculative.draft_tokens},
+        {"adaptive_dspine", engine_options.speculative.adaptive_dspine},
         {"mtp_policy",
          engine_options.speculative.mtp_policy == MtpDraftPolicy::Adaptive ? "adaptive" : "fixed"},
         {"mtp_attention_window", engine_options.speculative.mtp_attention_window},

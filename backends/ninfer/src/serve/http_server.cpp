@@ -1105,7 +1105,8 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
     if (options.speculative.backend == SpeculativeBackend::DFlash) spec.algorithm = kvmem::SpeculativeAlgorithm::DFlash;
     if (options.speculative.backend == SpeculativeBackend::DFlash2) spec.algorithm = kvmem::SpeculativeAlgorithm::DFlash2;
     spec.draft_tokens = options.speculative.draft_tokens;
-    spec.adaptive = options.speculative.mtp_policy == MtpDraftPolicy::Adaptive;
+    spec.adaptive = options.speculative.mtp_policy == MtpDraftPolicy::Adaptive ||
+                    options.speculative.adaptive_dspine;
     spec.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
     props["speculative"] = kvmem::speculative_json<nlohmann::json>(spec,
         {{kvmem::SpeculativeAlgorithm::Mtp, 15, true, true, 8, 8, "embedded"},

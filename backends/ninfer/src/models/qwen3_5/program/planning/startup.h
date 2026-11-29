@@ -120,6 +120,7 @@ struct SequencePlanningInputs {
     std::uint32_t draft_window              = 0;
     std::uint32_t lookup_ngram             = 0;
     MtpDraftPolicy mtp_policy               = MtpDraftPolicy::Fixed;
+    bool adaptive_dspine                   = false;
     std::uint32_t ngram_draft_window        = 0;
     std::uint32_t ngram_min_match           = 12;
     SpeculativeBackend speculative_backend  = SpeculativeBackend::None;
@@ -158,6 +159,7 @@ struct SequencePlanImpl {
     std::uint32_t draft_window              = 0;
     std::uint32_t lookup_ngram             = 0;
     MtpDraftPolicy mtp_policy               = MtpDraftPolicy::Fixed;
+    bool adaptive_dspine                   = false;
     // Copy proposals verified alongside the neural drafter; zero disables them.
     std::uint32_t ngram_draft_window        = 0;
     std::uint32_t ngram_min_match           = 12;

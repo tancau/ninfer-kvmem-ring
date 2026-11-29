@@ -53,6 +53,8 @@ struct SpeculativeOptions {
     std::uint32_t lookup_ngram = 0;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round.
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
+    // Experimental DSpine-only eager controller: propose and verify 1..7 drafts.
+    bool adaptive_dspine = false;
     // Optional target-verified copy proposals with MTP, DFlash or DFlash2.
     // Engine clamps valid widths above 15 to 15 when max_concurrency > 1, at construction.
     // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.

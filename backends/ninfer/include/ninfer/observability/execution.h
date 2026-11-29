@@ -68,7 +68,7 @@ struct SpeculativeStats {
     std::uint64_t accepted_tokens = 0;
     std::uint64_t fallback_steps  = 0;
     std::vector<std::uint64_t> accepted_per_position;
-    // Adaptive MTP: rounds verified at each width 1..draft_window, and width changes.
+    // Adaptive MTP/DSpine: rounds executed at each width 1..draft_window, and width changes.
     bool adaptive                    = false;
     std::uint64_t window_transitions = 0;
     std::vector<std::uint64_t> rounds_per_window;

@@ -482,7 +482,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
     const auto verify_drafts = static_cast<std::int32_t>(widest_verify_window(plan));
     const auto verify        = verify_drafts + 1;
     // Neural rounds verify the draft window and copy rounds the ngram window.
-    std::vector<std::int32_t> round_widths{drafts + 1};
+    // Adaptive DSpine may select every width from 1 through the fixed maximum.
+    std::vector<std::int32_t> round_widths;
+    if (plan.adaptive_dspine) {
+        for (std::uint32_t width = 1; width <= plan.draft_window; ++width)
+            round_widths.push_back(static_cast<std::int32_t>(width + 1U));
+    } else {
+        round_widths.push_back(drafts + 1);
+    }
+    const auto neural_widths = round_widths;
     if (plan.ngram_draft_window != 0 && plan.ngram_draft_window != plan.draft_window) {
         round_widths.push_back(static_cast<std::int32_t>(plan.ngram_draft_window) + 1);
     }
@@ -1054,7 +1062,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                               narrowest_drafts, verify_drafts, batch, batch);
                 // A copy round above batch one also runs the drafter at its own window, and a
                 // round after a copy round appends up to the widest window of target features.
-                const std::size_t proposal = dflash_proposal_capacity(drafts + 1, batch);
+                std::size_t proposal = 0;
+                for (const std::int32_t width : neural_widths)
+                    proposal = std::max(proposal, dflash_proposal_capacity(width, batch));
                 const std::size_t gather   = ops::logprob_topk_workspace_capacity_bytes(
                     dimension(parameters.model.resources().public_token_count), batch * verify);
                 out.dflash_round =
@@ -1151,6 +1161,17 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("max_concurrency must be in [1,8]");
+    }
+    if (options.speculative.adaptive_dspine) {
+        const auto& draft = parameters.model.config().draft;
+        if (options.speculative.backend != SpeculativeBackend::DFlash || !draft ||
+            !draft->dspine || options.speculative.draft_tokens != 7 ||
+            models::planned_proposal_head(options.speculative.proposal_head) != ProposalHead::Full ||
+            options.speculative.ngram_draft_tokens != 0 || options.max_concurrency != 1 ||
+            options.use_cuda_graph) {
+            throw std::invalid_argument("--adaptive-dspine requires a DSpine artifact, draft 7, "
+                                        "full head, ngram 0, one lane and --no-cuda-graph");
+        }
     }
     // Decode and verify rounds run the target's projections with the prefill's Linear policies, one
     // call over every lane's verify columns. The cuBLAS prefill route has to stay out of them -- it
@@ -1287,6 +1308,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->draft_window        = inputs.draft_window;
     impl->lookup_ngram        = inputs.lookup_ngram;
     impl->mtp_policy          = inputs.mtp_policy;
+    impl->adaptive_dspine     = inputs.adaptive_dspine;
     impl->ngram_draft_window  = inputs.ngram_draft_window;
     impl->ngram_min_match     = inputs.ngram_min_match;
     impl->speculative_backend = inputs.speculative_backend;
@@ -1584,6 +1606,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .draft_window               = options.speculative.draft_tokens,
         .lookup_ngram               = options.speculative.lookup_ngram,
         .mtp_policy                 = options.speculative.mtp_policy,
+        .adaptive_dspine            = options.speculative.adaptive_dspine,
         .ngram_draft_window         = options.speculative.ngram_draft_tokens,
         .ngram_min_match            = options.speculative.ngram_min_match,
         .speculative_backend        = options.speculative.backend,

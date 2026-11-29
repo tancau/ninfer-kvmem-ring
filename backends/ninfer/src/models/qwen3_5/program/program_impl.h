@@ -1166,6 +1166,7 @@ public:
     const std::uint32_t draft_window;
     const std::uint32_t lookup_ngram;
     const MtpDraftPolicy mtp_policy;
+    const bool adaptive_dspine;
     // Copy proposals verified alongside the neural drafter; zero disables them.
     const std::uint32_t ngram_draft_window;
     const std::uint32_t ngram_min_match;
@@ -1323,8 +1324,11 @@ public:
 
     std::optional<PinnedHostBuffer> round_host;
     std::optional<PinnedHostBuffer> score_logprobs_host;
-    // Present under adaptive MTP: picks each round's verification width.
+    // Present under adaptive MTP or eager adaptive DSpine: picks each round's width.
     std::optional<MtpAdaptiveBatchController> mtp_controller;
+    std::optional<MtpAdaptiveBatchController> dspine_controller;
+    std::uint32_t dspine_warmup_rounds = 0;
+    std::uint32_t dspine_last_width = 7;
     TokenId* host_tokens = nullptr;
     // The round's logprob records, [row, column]; a returned round's span points here until the
     // Engine commits it. The host copy of the device gather lands in logprobs_host, and

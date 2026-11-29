@@ -51,6 +51,12 @@ inline void apply_automatic_speculation(SpeculativeOptions& options, bool backen
 }
 
 inline void validate_speculative_cli_options(const SpeculativeOptions& options) {
+    if (options.adaptive_dspine &&
+        (options.backend != SpeculativeBackend::DFlash || options.draft_tokens != 7 ||
+         options.proposal_head != ProposalHead::Full || options.ngram_draft_tokens != 0)) {
+        throw std::invalid_argument("--adaptive-dspine requires --spec dflash --draft-tokens 7 "
+                                    "--full-draft-head --ngram-draft-tokens 0");
+    }
     if (!std::isfinite(options.draft_min_p) || options.draft_min_p < 0 ||
         options.draft_min_p > 1 ||
         (options.draft_min_p != 0 && options.backend != SpeculativeBackend::Mtp)) {

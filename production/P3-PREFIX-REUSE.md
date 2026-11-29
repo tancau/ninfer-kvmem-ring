@@ -53,7 +53,7 @@ replaced.
 ## Build notes
 
 The independent `sm86` candidate is `dspine-sm86-prefix/ninfer-serve.exe` with
-SHA-256 `b721b3bf2ebf65b06122dd8333e1fcccf0f1bc63961917fba1c6c05e23979a64`.
+SHA-256 `fb68ee622f4e34c47ca76d150fdc6a03493c25d4e9993899139e64823917e501`.
 The original production binary and DLL checksums remained unchanged.
 
 Two pre-existing source/header mismatches had to be repaired to build the
@@ -69,25 +69,66 @@ fields that were absent from its headers. Both fixes preserve existing behavior.
 | Source owner after fork | — | 8,604 tokens, actual hit | pass |
 | Forked owner continuation | — | 8,633 tokens, actual hit | pass |
 | Cold control | 0 | 0 tokens, no actual hit | pass |
-| Production prompt time, cold → shared | 9,929.7 ms | 440.7 ms | 21.62× |
+| Production prompt time, cold → shared | 11,593.7 ms | 485.0 ms | 23.91× |
 | 80K rule retention | 3/3 | 3/3 | pass |
 | Quality suite | 92/99 | 92/99 | pass |
 | Fixed suite total | 316.28 s | 316.36 s | +0.027% (noise) |
 | Fixed suite throughput | 458.50 tok/s | 459.50 tok/s | +0.217% |
 | Speculative acceptance | 0.3555 | 0.3555 | identical |
-| Crash recovery | 61.4–74.0 s historical | 71.6 s | recovered |
+| Crash recovery | 61.4–78.3 s observed | 78.3 s | recovered |
 
 Evidence:
 
-- `acceptance-results/prefix-owner-production-prefix.json`
-- `acceptance-results/rules-local-fork-hard-20261129-140225.json`
-- `evals/results/local-prefix-v2/summary.json`
+- `acceptance-results/prefix-owner-production-prefix-s4.json`
+- `acceptance-results/rules-local-prefix-s4-hard-20261129-164011.json`
+- `evals/results/local-prefix-v4/summary.json`
 - `acceptance-results/perf-baseline-prefix-pair.json`
 - `acceptance-results/perf-local-prefix.json`
 - `acceptance-results/compare-prefix-paired.json`
-- `acceptance-results/p0-prefix-final.json`
+- `acceptance-results/perf-baseline-current-check.json`
+- `acceptance-results/perf-prefix-s4-current.json`
+- `acceptance-results/compare-prefix-s4-current.json`
+- `acceptance-results/p0-prefix-s4-final.json`
+
+The original paired run remains the clean performance comparison (+0.027%
+elapsed, noise). A later same-condition check under heavier GPU load had large
+baseline outliers (491.74 s vs 421.31 s); token counts and acceptance remained
+identical, so it is not used to claim a speedup.
 
 Production is configured on `dspine-production-prefix.json` (same loopback
-ports, independent candidate binary, two retained sessions). Roll back with
+ports, independent candidate binary, four retained sessions). Roll back with
 `Switch-DSpine-Config.bat dspine-production.json`; the original binary remains
 in `dspine-sm86`.
+
+## Retention tuning
+
+A fixed workload created ten unique 2,913-token owners, then revisited them in
+reverse order:
+
+| `--kvmem-sessions` | Revisit hits | Max retained | Peak Host payload | Evictions |
+|---:|---:|---:|---:|---:|
+| 2 | 2/10 | 2 | 109 MiB | 16 |
+| 4 | 4/10 | 4 | 217 MiB | 12 |
+| 8 | 8/10 | 8 | 431 MiB | 4 |
+
+Production uses four: it doubles independent-owner retention over the first
+release while remaining well below the 12 GiB Host budget for long histories.
+Evidence: `acceptance-results/retention-sessions{2,4,8}-*.json`.
+
+## Log audit
+
+The old baseline log contains 1,690 completed requests and zero
+`shared_stable_prefix` hits. The new production log contains observed
+`shared_stable_prefix` reuse. Owner values themselves are not written to request
+logs, so real owner-key coverage cannot be calculated from logs alone; clients
+should keep sending stable `promptCacheKey`/`prompt_cache_key` or
+`kvmem.conversation_id`.
+
+Evidence: `acceptance-results/prefix-log-audit.json`.
+
+## Adaptive DSpine experiment
+
+An opt-in eager adaptive controller was implemented and exercised, but rejected
+for production: fixed-7 eager took 409.06 s, adaptive eager 431.44 s (+5.47%),
+and fixed-7 Graph remained substantially faster. The default fixed-7 Graph path
+is unchanged. See `P4-ADAPTIVE-DSPINE.md`.

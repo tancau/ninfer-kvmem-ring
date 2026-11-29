@@ -89,6 +89,25 @@ int run_serve_option_tests() {
         try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted invalid draft confidence");
     }
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash",
+                             "--draft-tokens", "7", "--full-draft-head",
+                             "--ngram-draft-tokens", "0", "--adaptive-dspine"})
+                          .speculative.adaptive_dspine,
+                      "server did not preserve --adaptive-dspine");
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"--spec", "mtp", "--draft-tokens", "7", "--adaptive-dspine"},
+             {"--spec", "dflash", "--draft-tokens", "3", "--full-draft-head",
+              "--ngram-draft-tokens", "0", "--adaptive-dspine"},
+             {"--spec", "dflash", "--draft-tokens", "7", "--ngram-draft-tokens", "0",
+              "--adaptive-dspine"},
+             {"--spec", "dflash", "--draft-tokens", "7", "--full-draft-head",
+              "--adaptive-dspine"}}) {
+        std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
+        full.insert(full.end(), args.begin(), args.end());
+        bool rejected = false;
+        try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid adaptive DSpine configuration");
+    }
     failures += check(!parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host"})
                                .hybrid_experts.dma_share.has_value(),
                       "server must default the expert DMA share to automatic");

@@ -1,0 +1,31 @@
+{
+  "engine": {
+    "exe": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86-prefix\\ninfer-serve.exe",
+    "model": "I:\\Bonsai-Project\\Bonsai-App\\models\\dspine-composite\\bonsai2.5-27b-dspine-pq2.ninfer",
+    "cwd": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86-prefix",
+    "host": "127.0.0.1", "port": 8084, "stats_port": 18094, "startup_timeout_seconds": 180,
+    "args": [
+      "--host", "127.0.0.1", "--port", "8084", "--model-id", "bonsai2.5-27b",
+      "--max-context", "262144", "--max-concurrency", "1", "--prefill-chunk", "256",
+      "--default-max-tokens", "16384", "--kvmem-budget", "57344", "--kvmem-gen-reserve", "16384",
+      "--kvmem-host-mib", "12288", "--kvmem-sink-tokens", "5120", "--kvmem-recent-tokens", "5120",
+      "--kvmem-sessions", "4", "--kv-dtype", "rk4v4", "--device-profile", "auto",
+      "--device-profile-path", "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\profiles\\rtx3060-dspine.json",
+      "--device", "0", "--spec", "dflash", "--draft-tokens", "1", "--full-draft-head",
+      "--ngram-draft-tokens", "0", "--vision", "--vision-residency", "resident",
+      "--vision-max-merged", "1024", "--default-thinking-budget", "8192",
+      "--presence-penalty", "0.8", "--frequency-penalty", "0.2", "--kvmem-score-agg", "max",
+      "--request-log-jsonl", "I:\\Bonsai-Project\\Bonsai-App\\logs\\requests-8084-draft1.jsonl",
+      "--request-log-max-mib", "512", "--request-log-keep", "4", "--fast-prefill-kernel",
+      "--gdn-state-fp16", "--stats-port", "18094"
+    ]
+  },
+  "proxy": {
+    "script": "keepalive_proxy.py", "listen_port": 8083, "upstream_port": 8084,
+    "keepalive_seconds": 15, "max_active": 8,
+    "log_jsonl": "I:\\Bonsai-Project\\Bonsai-App\\logs\\proxy-8083-draft1.jsonl",
+    "policy": {"reasoning_effort": "low", "thinking_budget_cap": 8192, "presence_penalty": 0.8, "frequency_penalty": 0.2}
+  },
+  "paths": {"log_dir": "I:\\Bonsai-Project\\Bonsai-App\\logs", "pid_dir": "I:\\Bonsai-Project\\Bonsai-App\\run", "status_file": "I:\\Bonsai-Project\\Bonsai-App\\run\\dspine-draft1-status.json"},
+  "open_webui": false
+}

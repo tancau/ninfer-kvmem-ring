@@ -218,9 +218,10 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
         .enabled               = speculative_backend != SpeculativeBackend::None,
         .draft_window          = draft_window,
         .accepted_per_position = std::vector<std::uint64_t>(widest_verify_window(), 0),
-        .adaptive              = mtp_controller.has_value(),
+        .adaptive              = mtp_controller.has_value() || dspine_controller.has_value(),
         .rounds_per_window =
-            std::vector<std::uint64_t>(mtp_controller.has_value() ? draft_window : 0U, 0),
+            std::vector<std::uint64_t>(mtp_controller.has_value() || dspine_controller.has_value()
+                                           ? draft_window : 0U, 0),
     };
     request.mtp_signal.reset();
     request.ngram_signal.reset();
@@ -1062,18 +1063,18 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
     const bool copy_round =
         std::any_of(matches.begin(), matches.end(),
                     [](const NgramProposer::Match& match) { return !match.tokens.empty(); });
-    const std::uint32_t verify_drafts = copy_round ? ngram_draft_window : draft_window;
-    const bool drafter_runs           = !copy_round || lanes.size() > 1;
+    const std::uint32_t prepared_drafts = copy_round ? ngram_draft_window : draft_window;
+    const bool drafter_runs             = !copy_round || lanes.size() > 1;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         dflash_host_ingress->copy_rows[row] = !matches[row].tokens.empty() ? 1 : 0;
     }
     for (std::size_t row = 0; copy_round && row < lanes.size(); ++row) {
         const auto row_extent = static_cast<std::uint32_t>(matches[row].tokens.size());
-        for (std::uint32_t step = 0; step < verify_drafts; ++step) {
+        for (std::uint32_t step = 0; step < prepared_drafts; ++step) {
             const TokenId token = step < row_extent ? matches[row].tokens[step] : 0;
-            dflash_host_ingress->ngram_tokens[row * verify_drafts + step] = token;
+            dflash_host_ingress->ngram_tokens[row * prepared_drafts + step] = token;
             for (std::uint32_t slot = 0; slot < ops::kSparseSpeculativeCandidates; ++slot) {
-                const auto candidate = row * verify_drafts * ops::kSparseSpeculativeCandidates +
+                const auto candidate = row * prepared_drafts * ops::kSparseSpeculativeCandidates +
                                        step * ops::kSparseSpeculativeCandidates + slot;
                 dflash_host_ingress->ngram_candidates[candidate] =
                     (token + static_cast<TokenId>(slot)) %
@@ -1082,10 +1083,14 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             }
         }
     }
-    const std::uint32_t width = verify_drafts + 1U;
+    const std::uint32_t prepared_width = prepared_drafts + 1U;
     // The previous round may have been a wider copy round, whose context append is still owed.
     const std::uint32_t widest_width    = widest_verify_window() + 1U;
     std::uint32_t maximum_frontier      = 0;
+    std::array<const MtpAdaptiveSignal*, kMaximumConcurrency> signals{};
+    std::array<std::uint32_t, kMaximumConcurrency> available{};
+    std::array<std::uint32_t, kMaximumConcurrency> room{};
+    std::uint64_t cohort_key = 1469598103934665603ULL;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const std::uint32_t lane = lanes[row];
         if (lane >= max_concurrency ||
@@ -1111,15 +1116,33 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             sequence.prefix_digests.size() != sequence.ledger_frontier) {
             throw std::logic_error("DFlash batch row is not decode-ready");
         }
-        // Reserve the complete verification width before binding compact target KV positions.
+        // Reserve the maximum verification width before binding compact target KV positions.
         if (kvmem_window_tokens) {
             prepare_window(sequence, sequence.execution_frontier,
-                           std::min(capacity, sequence.execution_frontier + width),false,false,kvmem::SelectionReason::DecodePressure);
+                           std::min(capacity, sequence.execution_frontier + prepared_width),false,false,kvmem::SelectionReason::DecodePressure);
         }
         // Graph selection follows compact target KV; the draft ring keeps logical positions.
         maximum_frontier =
             std::max(maximum_frontier, compact_position(sequence, sequence.execution_frontier));
+        signals[row] = &request.mtp_signal;
+        room[row] = std::min(budgets[row].generated_tokens_remaining,
+                             capacity - sequence.execution_frontier);
+        available[row] = std::min(draft_window, room[row] > 0 ? room[row] - 1U : 0U);
+        cohort_key ^= static_cast<std::uint64_t>(lane) << 32U | lane_epochs[lane];
+        cohort_key *= 1099511628211ULL;
     }
+    std::uint32_t round_drafts = copy_round ? ngram_draft_window : draft_window;
+    if (dspine_controller && !copy_round) {
+        const auto selected = dspine_controller->select(
+            std::span<const MtpAdaptiveSignal* const>(signals.data(), lanes.size()),
+            std::span<const std::uint32_t>(available.data(), lanes.size()),
+            std::span<const std::uint32_t>(room.data(), lanes.size()), cohort_key);
+        round_drafts = dspine_warmup_rounds < 8
+            ? draft_window
+            : std::clamp(selected, 1U, draft_window);
+    }
+    const std::uint32_t verify_drafts = round_drafts;
+    const std::uint32_t width = verify_drafts + 1U;
     // Verification attention partitions each row by its full window, so the envelope covers the
     // window rather than the drafts a row actually carries: a round the output budget capped keeps
     // the partition of the uncapped one.
@@ -1159,7 +1182,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             const std::uint32_t proposed =
                 !matches[row].tokens.empty()
                     ? static_cast<std::uint32_t>(matches[row].tokens.size())
-                    : (drafter_runs ? draft_window : 0U);
+                    : (drafter_runs ? round_drafts : 0U);
             const std::uint32_t extent =
                 std::min({proposed, max_by_budget, capacity - frontier - 1U});
             dflash_host_ingress->anchors[row] = sequence.ledger.back();
@@ -1198,7 +1221,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                              sequence.ledger.size());
             }
             dflash_host_ingress->proposal_valid_columns[row] =
-                static_cast<std::int32_t>(draft_window + 1U);
+                static_cast<std::int32_t>(round_drafts + 1U);
             dflash_host_ingress->proposal_extents[row]       = static_cast<std::int32_t>(extent);
             dflash_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1U);
             for (std::uint32_t column = 0; column < width; ++column) {
@@ -1249,7 +1272,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             *dflash_host_egress,
             state_images->continuation_hidden_store()};
         schedule_state.ngram                  = copy_round;
-        schedule_state.neural_proposal_drafts = draft_window;
+        schedule_state.neural_proposal_drafts = round_drafts;
 
         mark_workspace_usage(workspace_plan.dflash_round);
         execution::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
@@ -1300,6 +1323,15 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                     request.speculative_stats.accepted_per_position[static_cast<std::size_t>(i)] +=
                         1;
                 }
+                if (dspine_controller && matches[row].tokens.empty()) {
+                    request.mtp_signal.observe(extent, static_cast<std::uint32_t>(accepted_i));
+                    if (!request.speculative_stats.rounds_per_window.empty())
+                        ++request.speculative_stats.rounds_per_window[round_drafts - 1U];
+                    if (dspine_warmup_rounds >= 8 && round_drafts != dspine_last_width) {
+                        ++request.speculative_stats.window_transitions;
+                        dspine_last_width = round_drafts;
+                    }
+                }
             }
             if (!matches[row].tokens.empty()) {
                 record_ngram_round(request, matches[row], extent,
@@ -1316,6 +1348,11 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             };
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;
+        }
+        if (dspine_controller && !copy_round) {
+            ++dspine_warmup_rounds;
+            dspine_controller->observe_execution(static_cast<std::uint32_t>(lanes.size()),
+                                                 round_drafts, seconds);
         }
         return runtime::BatchedGeneratedRound{
             .tokens     = std::span<const TokenId>(dflash_host_egress->licensed_tokens.data(),

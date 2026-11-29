@@ -20,7 +20,7 @@
       "--kvmem-host-mib", "12288",
       "--kvmem-sink-tokens", "5120",
       "--kvmem-recent-tokens", "5120",
-      "--kvmem-sessions", "2",
+      "--kvmem-sessions", "4",
       "--kv-dtype", "rk4v4",
       "--device-profile", "auto",
       "--device-profile-path", "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\profiles\\rtx3060-dspine.json",
