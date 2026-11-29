@@ -1886,6 +1886,8 @@ int test_trimmed_source_cache_boundaries() {
             const auto prepared       = frontend.prepare(input);
             const auto& data          = FrontendFactory::inspect(prepared);
             const auto& opportunities = data.context_cache.opportunities;
+            failures += check(!data.context_cache.allow_engine_automatic_shared_prefixes,
+                              "automatic-sharing opt-out was lost during prompt preparation");
             if (item.prefix) {
                 const std::string expected =
                     "<|im_start|>" +

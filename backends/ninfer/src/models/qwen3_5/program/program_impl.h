@@ -564,6 +564,7 @@ struct KvmemHistoryMatch {
     std::size_t history;
     KvmemCheckpointKind kind;
     std::uint32_t frontier;
+    bool fork = false; // foreign exact-prefix discovery never consumes its source
 };
 
 using KvmemHostRecord = kvmem::HostKvRecord;
@@ -2179,6 +2180,8 @@ private:
     bool progress_memory_storage();
     bool memory_maintenance_pending() const noexcept;
     std::optional<KvmemHistoryMatch> memory_restorable_history(const PreparedPromptData& prompt) const;
+    std::unique_ptr<KvmemWindowState> fork_memory_history(const KvmemWindowState& source,
+                                                          const KvmemPrefixCheckpoint& checkpoint);
     std::uint32_t memory_observed_prefix(const PreparedPromptData& prompt) const;
     std::uint32_t memory_reuse_anchor(const PreparedPromptData& prompt, std::uint32_t base,
                                      std::uint32_t observed) const;

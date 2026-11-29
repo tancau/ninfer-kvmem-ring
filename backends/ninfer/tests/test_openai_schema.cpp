@@ -1720,12 +1720,38 @@ int test_prompt_cache_key_grants_long_anchor() {
     keyed["prompt_cache_key"] = "pi-session-1";
     failures += check(parse(keyed).generation.private_cache_boundary_at_prompt_end,
                       "a Chat prompt_cache_key grants a long anchor at the end of the prompt");
+    failures += check(parse(keyed).generation.cache_session_key == "pi-session-1",
+                      "a Chat prompt_cache_key reaches the KVMem owner");
     keyed["prompt_cache_key"] = nullptr;
-    failures += check(!parse(keyed).generation.private_cache_boundary_at_prompt_end,
+    failures += check(!parse(keyed).generation.private_cache_boundary_at_prompt_end &&
+                          !parse(keyed).generation.cache_session_key,
                       "a null prompt_cache_key names no conversation");
     keyed["prompt_cache_key"] = "";
-    failures += check(!parse(keyed).generation.private_cache_boundary_at_prompt_end,
+    failures += check(!parse(keyed).generation.private_cache_boundary_at_prompt_end &&
+                          !parse(keyed).generation.cache_session_key,
                       "an empty prompt_cache_key names no conversation");
+
+    Json camel                = base_request();
+    camel["promptCacheKey"]   = "sdk-session-1";
+    failures += check(parse(camel).generation.cache_session_key == "sdk-session-1",
+                      "the SDK promptCacheKey alias reaches the same KVMem owner");
+    camel["prompt_cache_key"] = "sdk-session-1";
+    failures += check(parse(camel).generation.cache_session_key == "sdk-session-1",
+                      "matching prompt cache key aliases are accepted");
+    camel["prompt_cache_key"] = "different-session";
+    failures += check(api_error([&] { (void)parse(camel); }).param == "promptCacheKey",
+                      "conflicting prompt cache key aliases are rejected");
+
+    Json extension          = base_request();
+    extension["kvmem"]      = Json{{"conversation_id", "conversation-1"}};
+    failures += check(parse(extension).generation.cache_session_key == "conversation-1",
+                      "kvmem.conversation_id reaches the KVMem owner");
+    extension["prompt_cache_key"] = "prompt-owner";
+    failures += check(parse(extension).generation.cache_session_key == "conversation-1",
+                      "an explicit conversation id takes precedence over a prompt owner hint");
+    extension["kvmem"]["conversation_id"] = "";
+    failures += check(api_error([&] { (void)parse(extension); }).param == "kvmem.conversation_id",
+                      "an empty explicit conversation id is rejected");
 
     // A gateway that namespaces keys per user sends more than the API's 64 bytes.
     keyed["prompt_cache_key"] = std::string(ninfer::kMaximumContextCacheSessionKeyBytes, 'k');

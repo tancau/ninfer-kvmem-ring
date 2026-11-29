@@ -1,0 +1,13 @@
+[
+  {
+    "name": "bonsai25-dspine",
+    "url": "http://127.0.0.1:8083/v1",
+    "model": "bonsai2.5-27b",
+    "temp": 0,
+    "max_tokens": 6144,
+    "timeout": 900,
+    "extra": {
+      "reasoning_effort": "low"
+    }
+  }
+]

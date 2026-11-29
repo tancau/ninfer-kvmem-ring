@@ -383,6 +383,11 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
 
     input.context_cache.allow_engine_automatic_shared_prefixes =
         request.allow_engine_automatic_shared_prefixes;
+    if (request.cache_session_key) {
+        input.context_cache.session_key = request.cache_session_key;
+        input.context_cache.retention = ninfer::CacheRetentionHint::LiveSession;
+        input.context_cache.update_session_index = true;
+    }
     if (request.private_cache_boundary_at_prompt_end && !input.messages.empty()) {
         const ninfer::PromptCacheMarker automatic{
             .after_message_count = static_cast<std::uint32_t>(input.messages.size()),

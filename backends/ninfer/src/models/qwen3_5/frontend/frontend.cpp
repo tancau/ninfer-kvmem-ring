@@ -628,6 +628,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
         throw std::invalid_argument("context cache retention hint is invalid");
     }
     out.update_session_index = hints.update_session_index;
+    out.allow_engine_automatic_shared_prefixes = hints.allow_engine_automatic_shared_prefixes;
 
     for (const PromptCacheMarker marker : hints.markers) {
         switch (marker.kind) {

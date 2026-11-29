@@ -1000,7 +1000,9 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     plan->summary.prefix_reuse_path      = plan->reuse;
     if (plan->memory_restore_frontier) {
         if (const auto match = memory_restorable_history(prompt)) {
-            plan->summary.prefix_reuse_path = match->kind == KvmemCheckpointKind::Endpoint
+            plan->summary.prefix_reuse_path = match->fork
+                ? PrefixReusePath::SharedStablePrefix
+                : match->kind == KvmemCheckpointKind::Endpoint
                 ? PrefixReusePath::PrivateEndpoint : (match->kind == KvmemCheckpointKind::InputFallback ||
                                                        match->kind == KvmemCheckpointKind::Reconstruction)
                 ? PrefixReusePath::PrivateTurnClosure : PrefixReusePath::PrivateResponseReplay;

@@ -69,6 +69,8 @@ struct GenerationMetrics {
 
 struct GenerationOutcome {
     std::vector<ninfer::TokenId> tokens; // the generated token ids
+    std::vector<ninfer::TokenId> prompt_token_ids;
+    bool return_token_ids = false;
     // The catalog cell and session digest the finished session was retained under; -1 and empty
     // when it was not retained.
     std::int32_t id_slot = -1;
@@ -129,6 +131,8 @@ struct PreparedRequest {
     double prepare_seconds     = 0.0;
     double acquisition_seconds = 0.0;
     PromptPreparationStats preparation;
+    std::vector<ninfer::TokenId> prompt_token_ids;
+    bool return_token_ids = false;
     int prompt_tokens    = 0;
     // The output budget submitted to the Engine, after any concurrent-lane derivation.
     int requested_output_tokens = 0;

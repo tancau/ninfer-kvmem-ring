@@ -2,6 +2,7 @@
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "kvmem/cache_owner.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -893,6 +894,41 @@ TemplateOptions parse_template_options(const Json& body) {
     return output;
 }
 
+void parse_cache_owner(const Json& body, GenerationRequest& output) {
+    kvmem::CacheOwnerHints owner;
+    const auto read_key = [&](const Json& value, const char* field, bool allow_empty) {
+        if (!value.is_string()) {
+            bad_request(std::string(field) + " must be a string", field);
+        }
+        auto key = value.get<std::string>();
+        if (key.size() > ninfer::kMaximumContextCacheSessionKeyBytes || (!allow_empty && key.empty())) {
+            bad_request(std::string(field) + " must contain " + (allow_empty ? "0" : "1") +
+                            " to 256 UTF-8 bytes", field);
+        }
+        return key;
+    };
+    for (const char* field : {"prompt_cache_key", "promptCacheKey"}) {
+        if (!body.contains(field) || body.at(field).is_null()) { continue; }
+        const auto value = read_key(body.at(field), field, true);
+        (std::string(field) == "prompt_cache_key" ? owner.prompt : owner.sdk_prompt) = value;
+    }
+    if (body.contains("kvmem") && !body.at("kvmem").is_null()) {
+        const auto& extension = body.at("kvmem");
+        if (!extension.is_object()) {
+            bad_request("kvmem must be an object", "kvmem");
+        }
+        if (extension.contains("conversation_id") && !extension.at("conversation_id").is_null()) {
+            owner.conversation = read_key(extension.at("conversation_id"), "kvmem.conversation_id", false);
+        }
+    }
+    try {
+        output.cache_session_key = kvmem::resolve_cache_owner(owner);
+    } catch (const std::invalid_argument& error) {
+        bad_request(error.what(), "promptCacheKey");
+    }
+    output.private_cache_boundary_at_prompt_end = output.cache_session_key.has_value();
+}
+
 void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
     if (!body.contains("reasoning_effort") || body.at("reasoning_effort").is_null()) { return; }
     if (!body.at("reasoning_effort").is_string()) {
@@ -998,13 +1034,9 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     output.generation.graft                     = parse_graft_field(body);
     output.generation.thinking_budget           = parse_thinking_budget_field(body);
     apply_openai_prompt_cache_policy(output.generation, cache_policy);
-    // As on Responses: a client that names its conversation will extend the prompt, so the Engine
-    // keeps a resumable point at its end. The automatic boundary sits before the last user
-    // message, so a tool-calling exchange (many requests, no new user turn between them) would
-    // otherwise resume from the start of the exchange instead of from the previous request.
-    output.generation.private_cache_boundary_at_prompt_end =
-        body.contains("prompt_cache_key") && body.at("prompt_cache_key").is_string() &&
-        !body.at("prompt_cache_key").get_ref<const std::string&>().empty();
+    // A named conversation gets a resumable prompt-end boundary. KVMem also uses
+    // this owner to find exact retained histories without enabling the native cache.
+    parse_cache_owner(body, output.generation);
     return output;
 }
 

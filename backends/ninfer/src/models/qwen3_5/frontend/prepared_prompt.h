@@ -122,6 +122,8 @@ struct PreparedContextCache {
     std::vector<PreparedCacheOpportunity> opportunities;
     // Controls replacement of a named SessionIndex entry, not anonymous source ownership.
     bool update_session_index = true;
+    // Foreign KVMem exact-prefix discovery remains separately gated by this hint.
+    bool allow_engine_automatic_shared_prefixes = true;
 };
 
 struct PrepareStats {

@@ -146,6 +146,28 @@ int main(int argc, char** argv) {
         run("B-cold", b, false);
         require(first.generated_token_ids == run("A-return", a, true).generated_token_ids,
                 "A/B/A changed the trusted result");
+
+        // Identical tokens under a different named owner may share only through a
+        // non-destructive fork. Both the source and the child must remain reusable.
+        auto shared_a = history("shared-template");
+        shared_a.context_cache.session_key = "shared-A";
+        const auto shared_first = run("shared-A-cold", shared_a, false);
+        auto shared_b = shared_a;
+        shared_b.context_cache.session_key = "shared-B";
+        const auto shared_foreign = run("shared-B-fork", shared_b, true);
+        require(shared_foreign.prefix_reuse_path == ninfer::PrefixReusePath::SharedStablePrefix,
+                "foreign exact prefix was not reported as a shared stable prefix");
+        require(shared_first.generated_token_ids == shared_foreign.generated_token_ids,
+                "foreign exact-prefix fork changed the trusted result");
+        auto shared_disabled = shared_a;
+        shared_disabled.context_cache.session_key = "shared-no-auto";
+        shared_disabled.context_cache.allow_engine_automatic_shared_prefixes = false;
+        run("shared-no-auto", shared_disabled, false);
+        require(shared_first.generated_token_ids == run("shared-A-return", shared_a, true).generated_token_ids,
+                "foreign fork consumed or changed its source history");
+        require(shared_first.generated_token_ids == run("shared-B-return", shared_b, true).generated_token_ids,
+                "forked child did not become an independent reusable owner");
+
         run("C-cold", c, false);
         run("D-pressure", d, false);
         require(engine.memory_summary().kvmem.history_evictions > 0, "Host pressure did not evict");

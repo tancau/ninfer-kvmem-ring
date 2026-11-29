@@ -683,7 +683,24 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                 std::move(input.context_cache.markers);
             const bool protocol_allows_engine_automatic =
                 input.context_cache.allow_engine_automatic_shared_prefixes;
+            auto protocol_owner = std::move(input.context_cache.session_key);
+            const bool protocol_live_session =
+                input.context_cache.retention == ninfer::CacheRetentionHint::LiveSession;
+            const bool protocol_updates_session = input.context_cache.update_session_index;
             input.context_cache = std::move(context_cache);
+            // Chat owner aliases are protocol hints, while Responses/stored sessions
+            // supply the explicit hints argument. Preserve the latter's precedence,
+            // but do not erase a named Chat lineage when no explicit owner exists.
+            if (cache_participation == CacheParticipation::ReadWrite && protocol_owner &&
+                !input.context_cache.session_key) {
+                input.context_cache.session_key = std::move(protocol_owner);
+                if (protocol_live_session &&
+                    input.context_cache.retention == ninfer::CacheRetentionHint::Default) {
+                    input.context_cache.retention = ninfer::CacheRetentionHint::LiveSession;
+                }
+                input.context_cache.update_session_index =
+                    input.context_cache.update_session_index && protocol_updates_session;
+            }
             input.context_cache.markers.insert(input.context_cache.markers.end(),
                                                std::make_move_iterator(protocol_markers.begin()),
                                                std::make_move_iterator(protocol_markers.end()));

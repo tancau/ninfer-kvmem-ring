@@ -241,6 +241,8 @@ struct GenerationRequest {
     // llama.cpp's cache_prompt: false keeps the request out of the context cache, neither reusing
     // a cached prefix nor retaining its own.
     bool cache_prompt = true;
+    // Serving extension: retain the prepared prompt token ids in the outcome.
+    bool return_token_ids = false;
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = kMaximumToolNameLength;
     ToolChoice tool_choice;
@@ -263,6 +265,8 @@ struct GenerationRequest {
     // --default-graft (if any); an empty name explicitly selects no graft.
     std::optional<std::string> graft;
     ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    // Client-managed conversation lineage used by KVMem's exact history reuse.
+    std::optional<std::string> cache_session_key;
     bool private_cache_boundary_at_prompt_end   = false;
     bool allow_engine_automatic_shared_prefixes = true;
     // False asks for at most one tool call per assistant turn. Decoding is not constrained; the

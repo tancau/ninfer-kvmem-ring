@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ninfer::models::qwen3_5::detail {
@@ -1729,8 +1730,6 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
 std::optional<KvmemHistoryMatch> ProgramImpl::memory_restorable_history(const PreparedPromptData& prompt) const {
     if (!kvmem_window_tokens || !prompt.identity.reusable || (prompt.context_cache.session_key &&
         !prompt.context_cache.update_session_index)) return std::nullopt;
-    std::optional<KvmemHistoryMatch> best;
-    std::size_t best_frontier = 0;
     unsigned prefix_rejected = 0, identity_rejected = 0, query_rejected = 0, incomplete = 0, branch_rejected = 0;
     const auto kind_of = [](const KvmemCheckpointRecord& record) {
         using Purpose = kvmem::CheckpointPurpose;
@@ -1742,83 +1741,177 @@ std::optional<KvmemHistoryMatch> ProgramImpl::memory_restorable_history(const Pr
     };
     const auto limit = kvmem::prefix_restore_limit(prompt.token_ids.size(), prompt.token_ids.size(),
                                                   prompt.token_ids.size(), true);
-    for (std::size_t index = 0; index < memory_histories.size(); ++index) {
-        const auto& history = memory_histories[index];
-        if (!history || !history->stamp.valid ||
-            history->session_key != prompt.context_cache.session_key) continue;
-        if (history->coverage.policy().enabled && !history->session_key) {
-            // Restoring consumes this owner's archive. A new root/periodic
-            // point must not turn a different anonymous conversation into a
-            // destructive suffix edit. Explicit session keys authorize edits.
-            const KvmemPrefixCheckpoint* latest = nullptr;
-            for (const auto kind : checkpoint_kinds(*history)) {
-                const auto* cp = memory_checkpoint(*history, kind);
-                if (cp && (!latest || cp->prefix.size() > latest->prefix.size())) latest = cp;
+    // Own lineage first. Only a named, new-user Query may discover a foreign
+    // exact prefix, and that hit is always forked rather than consumed.
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        std::optional<KvmemHistoryMatch> best;
+        std::size_t best_frontier = 0;
+        for (std::size_t index = 0; index < memory_histories.size(); ++index) {
+            const auto& history = memory_histories[index];
+            if (!history || !history->stamp.valid) continue;
+            const bool own = history->session_key == prompt.context_cache.session_key;
+            if (pass == 0 && !own) continue;
+            if (pass == 1) {
+                // The first shared-prefix release is RAM-only and single-lane.
+                // SSD forks and cross-lane source pinning need broader transactions.
+                if (own || max_concurrency != 1 || kvmem_options.retained_sessions < 2 ||
+                    kvmem_options.disk_bytes || !prompt.context_cache.session_key ||
+                    !prompt.context_cache.allow_engine_automatic_shared_prefixes ||
+                    !history->session_key || !prompt.memory_query || !prompt.memory_query->count) continue;
             }
-            if (!latest) continue;
-            const auto shared = std::mismatch(latest->prefix.begin(), latest->prefix.end(),
-                prompt.token_ids.begin(), prompt.token_ids.end()).first - latest->prefix.begin();
-            if (!kvmem::checkpoint_anonymous_continuation(shared, history->output_begin, latest->prefix.size()) ||
-                !latest->prefix_identity.matches(prompt, std::min<size_t>(shared, history->output_begin))) {
-                ++branch_rejected;
-                continue;
+            if (pass == 0 && history->coverage.policy().enabled && !history->session_key) {
+                const KvmemPrefixCheckpoint* latest = nullptr;
+                for (const auto kind : checkpoint_kinds(*history)) {
+                    const auto* cp = memory_checkpoint(*history, kind);
+                    if (cp && (!latest || cp->prefix.size() > latest->prefix.size())) latest = cp;
+                }
+                if (!latest) continue;
+                const auto shared = std::mismatch(latest->prefix.begin(), latest->prefix.end(),
+                    prompt.token_ids.begin(), prompt.token_ids.end()).first - latest->prefix.begin();
+                if (!kvmem::checkpoint_anonymous_continuation(shared, history->output_begin, latest->prefix.size()) ||
+                    !latest->prefix_identity.matches(prompt, std::min<size_t>(shared, history->output_begin))) {
+                    ++branch_rejected;
+                    continue;
+                }
+            }
+            const auto valid = [&](const KvmemCheckpointRecord& record) {
+                const auto& checkpoint = *record.data;
+                const auto frontier = static_cast<std::uint32_t>(checkpoint.prefix.size());
+                const auto pages = kv_pages_for_tokens(frontier);
+                bool complete = frontier && checkpoint.state_bytes() &&
+                    checkpoint.state_bytes() == state_images->host_layout().image_bytes &&
+                    (pass == 0 || checkpoint.state) &&
+                    frontier == checkpoint.identity.stamp.frontier && history->statistics && history->selector &&
+                    history->statistics_frontier >= frontier && history->archive.size() >= pages &&
+                    history->host_versions.size() >= pages;
+                for (std::uint32_t page = 0; complete && page < pages; ++page)
+                    complete = history->archive[page] && history->host_versions[page] >= valid_columns(page, frontier);
+                if (!complete) { ++incomplete; return false; }
+                if (frontier >= prompt.token_ids.size() ||
+                    !std::equal(checkpoint.prefix.begin(), checkpoint.prefix.end(), prompt.token_ids.begin())) {
+                    ++prefix_rejected; return false;
+                }
+                if (!checkpoint.prefix_identity.matches(prompt, frontier)) { ++identity_rejected; return false; }
+                const auto query=memory_query_span(prompt);
+                const auto admission=kvmem::query_replay_plan({query.begin,query.begin+query.count},query.begin,
+                    prompt.token_ids.size(),kvmem_options.query_replay_max_tokens,page_tokens,
+                    std::min<uint64_t>((query.begin+63)/64,kvmem_options.selected_tokens/page_tokens),
+                    kvmem_window_tokens/page_tokens,backend_kv_pages ? std::max(draft_window,ngram_draft_window)+draft_window : 0);
+                const auto workspace=backend_kv_pages ? std::max(draft_window,ngram_draft_window)+draft_window : 0;
+                const bool needs_recall=checkpoint.resident_pages.size()<pages ||
+                    prompt.token_ids.size()+workspace>kvmem_window_tokens;
+                if (admission.admitted && needs_recall && prompt.memory_query &&
+                    frontier > memory_query_span(prompt).begin && !memory_user_already_evaluated(prompt, frontier)) {
+                    ++query_rejected; return false;
+                }
+                return true;
+            };
+            const auto prefer = [&](const KvmemCheckpointRecord& a, const KvmemCheckpointRecord& b) {
+                return std::find(kKvmemCheckpointKinds.begin(), kKvmemCheckpointKinds.end(), kind_of(a)) <
+                       std::find(kKvmemCheckpointKinds.begin(), kKvmemCheckpointKinds.end(), kind_of(b));
+            };
+            auto candidate = history->checkpoints.select(limit, valid, prefer);
+            const auto archived = history->coverage.select(limit, valid);
+            if (archived && (!candidate || archived->data->prefix.size()>candidate->data->prefix.size())) candidate=archived;
+            auto selected_kind=candidate ? kind_of(*candidate) : KvmemCheckpointKind::Base;
+            if (candidate == archived && archived) for(size_t i=0;i<history->coverage.slots();++i)
+                if(history->coverage.at(i) && &history->coverage.at(i)->record==archived)
+                    selected_kind=KvmemCheckpointKind(unsigned(KvmemCheckpointKind::CoverageBegin)+i);
+            if (candidate) {
+                const auto frontier = candidate->data->prefix.size();
+                if (frontier > best_frontier || (frontier == best_frontier && best &&
+                        history->publication_order > memory_histories[best->history]->publication_order)) {
+                    best = KvmemHistoryMatch{index, selected_kind, static_cast<std::uint32_t>(frontier), pass != 0};
+                    best_frontier = frontier;
+                }
             }
         }
-        const auto valid = [&](const KvmemCheckpointRecord& record) {
-            const auto& checkpoint = *record.data;
-            const auto frontier = static_cast<std::uint32_t>(checkpoint.prefix.size());
-            const auto pages = kv_pages_for_tokens(frontier);
-            bool complete = frontier && checkpoint.state_bytes() &&
-                checkpoint.state_bytes() == state_images->host_layout().image_bytes &&
-                frontier == checkpoint.identity.stamp.frontier && history->statistics && history->selector &&
-                history->statistics_frontier >= frontier && history->archive.size() >= pages &&
-                history->host_versions.size() >= pages;
-            for (std::uint32_t page = 0; complete && page < pages; ++page)
-                complete = history->archive[page] && history->host_versions[page] >= valid_columns(page, frontier);
-            if (!complete) { ++incomplete; return false; }
-            if (frontier >= prompt.token_ids.size() ||
-                !std::equal(checkpoint.prefix.begin(), checkpoint.prefix.end(), prompt.token_ids.begin())) {
-                ++prefix_rejected; return false;
-            }
-            if (!checkpoint.prefix_identity.matches(prompt, frontier)) { ++identity_rejected; return false; }
-            const auto query=memory_query_span(prompt);
-            const auto admission=kvmem::query_replay_plan({query.begin,query.begin+query.count},query.begin,
-                prompt.token_ids.size(),kvmem_options.query_replay_max_tokens,page_tokens,
-                std::min<uint64_t>((query.begin+63)/64,kvmem_options.selected_tokens/page_tokens),
-                kvmem_window_tokens/page_tokens,backend_kv_pages ? std::max(draft_window,ngram_draft_window)+draft_window : 0);
-            const auto workspace=backend_kv_pages ? std::max(draft_window,ngram_draft_window)+draft_window : 0;
-            const bool needs_recall=checkpoint.resident_pages.size()<pages ||
-                prompt.token_ids.size()+workspace>kvmem_window_tokens;
-            if (admission.admitted && needs_recall && prompt.memory_query &&
-                frontier > memory_query_span(prompt).begin && !memory_user_already_evaluated(prompt, frontier)) {
-                ++query_rejected; return false;
-            }
-            return true;
-        };
-        const auto prefer = [&](const KvmemCheckpointRecord& a, const KvmemCheckpointRecord& b) {
-            return std::find(kKvmemCheckpointKinds.begin(), kKvmemCheckpointKinds.end(), kind_of(a)) <
-                   std::find(kKvmemCheckpointKinds.begin(), kKvmemCheckpointKinds.end(), kind_of(b));
-        };
-        auto candidate = history->checkpoints.select(limit, valid, prefer);
-        const auto archived = history->coverage.select(limit, valid);
-        if (archived && (!candidate || archived->data->prefix.size()>candidate->data->prefix.size())) candidate=archived;
-        auto selected_kind=candidate ? kind_of(*candidate) : KvmemCheckpointKind::Base;
-        if (candidate == archived && archived) for(size_t i=0;i<history->coverage.slots();++i)
-            if(history->coverage.at(i) && &history->coverage.at(i)->record==archived)
-                selected_kind=KvmemCheckpointKind(unsigned(KvmemCheckpointKind::CoverageBegin)+i);
-        if (candidate) {
-            const auto frontier = candidate->data->prefix.size();
-            if (frontier > best_frontier || (frontier == best_frontier && best &&
-                    history->publication_order > memory_histories[best->history]->publication_order)) {
-                best = KvmemHistoryMatch{index, selected_kind, static_cast<std::uint32_t>(frontier)};
-                best_frontier = frontier;
-            }
-        }
+        if (best) return best;
     }
     if (kvmem_options.verify_transfers)
-        std::fprintf(stderr, "KVMEM_HISTORY_LOOKUP frontier=%zu prefix_rejected=%u identity_rejected=%u query_rejected=%u incomplete=%u branch_rejected=%u\n",
-                     best_frontier, prefix_rejected, identity_rejected, query_rejected, incomplete, branch_rejected);
-    return best;
+        std::fprintf(stderr, "KVMEM_HISTORY_LOOKUP frontier=0 prefix_rejected=%u identity_rejected=%u query_rejected=%u incomplete=%u branch_rejected=%u\n",
+                     prefix_rejected, identity_rejected, query_rejected, incomplete, branch_rejected);
+    return std::nullopt;
+}
+
+std::unique_ptr<KvmemWindowState> ProgramImpl::fork_memory_history(
+    const KvmemWindowState& source, const KvmemPrefixCheckpoint& checkpoint) {
+    const auto frontier = static_cast<std::uint32_t>(checkpoint.prefix.size());
+    const auto pages = kv_pages_for_tokens(frontier);
+    if (!frontier || pages > source.archive.size() || pages > source.host_versions.size() ||
+        !source.archive.front() || !source.statistics || !source.selector) {
+        throw std::logic_error("KVMem foreign prefix is incomplete");
+    }
+    auto child = std::make_unique<KvmemWindowState>();
+    child->stamp = checkpoint.identity.stamp;
+    child->stamp.session = {next_window_session.fetch_add(1), 1};
+    child->statistics = source.statistics->fork_mean_prefix(frontier);
+    child->statistics->truncate_to(frontier);
+    child->statistics_frontier = frontier;
+    if (memory_statistics) child->query_rows.resize(memory_statistics->layers);
+    child->selector = std::make_unique<kvmem::KvMemStore>(*source.selector);
+    child->selector->truncate_to(frontier);
+    child->graph = checkpoint.graph;
+    child->feedback.restore(checkpoint.feedback);
+    child->attention_scope = checkpoint.attention_scope;
+    child->output_begin = source.output_begin;
+    child->request_messages = source.request_messages;
+    child->think_open = source.think_open;
+    child->think_close = source.think_close;
+    child->coverage = source.coverage;
+    child->coverage.truncate(frontier);
+    child->checkpoints = source.checkpoints;
+
+    std::unordered_map<const KvmemPrefixCheckpoint*, std::shared_ptr<KvmemPrefixCheckpoint>> copies;
+    for (const auto kind : checkpoint_kinds(source)) {
+        const auto* original = memory_checkpoint(source, kind);
+        if (!original || original->prefix.size() > frontier || copies.count(original)) continue;
+        auto copy = std::make_shared<KvmemPrefixCheckpoint>(*original);
+        copy->identity.stamp.session = child->stamp.session;
+        copies.emplace(original, std::move(copy));
+    }
+    for (const auto kind : checkpoint_kinds(*child)) {
+        auto& slot = memory_checkpoint_slot(*child, kind);
+        if (slot && slot->prefix.size() <= frontier) slot = copies.at(slot.get());
+        else slot.reset();
+    }
+    for (std::size_t index = 0; index < child->coverage.slots(); ++index) {
+        auto* entry = child->coverage.at(index);
+        if (!entry || !entry->record.data) continue;
+        auto& copy = copies.at(entry->record.data.get());
+        entry->record.data = copy;
+        entry->info.identity = copy.get();
+        entry->info.bytes = entry->record.checkpoint_info().bytes;
+    }
+
+    child->archive.reserve(pages);
+    for (std::uint32_t page = 0; page < pages; ++page)
+        child->archive.push_back(source.archive[page].fork());
+    child->host_versions.resize(pages);
+    for (std::uint32_t page = 0; page < pages; ++page)
+        child->host_versions[page] = valid_columns(page, frontier);
+    child->payload_bytes = pages * source.archive.front().size();
+    const auto clip_pages = [pages](std::vector<std::uint32_t>& values) {
+        values.erase(std::remove_if(values.begin(), values.end(), [pages](std::uint32_t page) {
+            return page >= pages;
+        }), values.end());
+    };
+    child->pinned_pages = source.pinned_pages;
+    child->demoted_pages = source.demoted_pages;
+    child->system_pages = source.system_pages;
+    child->tool_pages = source.tool_pages;
+    child->brief_pages = source.brief_pages;
+    child->dynamic_sink_pages = source.dynamic_sink_pages;
+    child->media_pages = source.media_pages;
+    for (auto* values : {&child->pinned_pages, &child->demoted_pages, &child->system_pages, &child->tool_pages,
+                         &child->brief_pages, &child->dynamic_sink_pages, &child->media_pages}) {
+        clip_pages(*values);
+    }
+    if (kvmem_options.verify_transfers)
+        std::fprintf(stderr, "KVMEM_HISTORY_FORK frontier=%u pages=%u source_session=%llu child_session=%llu\n",
+                     frontier, pages, static_cast<unsigned long long>(source.stamp.session.id),
+                     static_cast<unsigned long long>(child->stamp.session.id));
+    return child;
 }
 
 bool ProgramImpl::prepare_memory_materialization(MaterializationTransaction& transaction) {
@@ -1833,6 +1926,7 @@ bool ProgramImpl::prepare_memory_materialization(MaterializationTransaction& tra
         return true; // ordinary quoted-prefix replay remains the fallback
     }
     auto& history = *memory_histories[match->history];
+    if (match->fork) return true; // the retained source stays immutable; child preparation happens at restore
     auto& pending = transaction.memory_history;
     try {
         if (pending) {
@@ -1935,20 +2029,41 @@ bool ProgramImpl::restore_memory_history(SequenceState& sequence, RequestControl
     const auto frontier = std::optional<std::uint32_t>(match->frontier);
     if (*frontier != staged.memory_restore_frontier ||
         staged.memory_restore_generation != history->stamp.session.id) return false;
-    // Materialize attachments before consuming the history or mutating native
-    // state. A failed read leaves every cold source valid and retryable.
-    for (const auto kind : checkpoint_kinds(*history)) {
-        if (history->coverage.policy().enabled && kind != match->kind) continue;
-        auto& slot = memory_checkpoint_slot(*history, kind);
-        if (!slot || slot->state || !slot->cold_state.size()) continue;
-        checkpoint_memory_room(sequence.window,slot->state_bytes());
-        auto state = memory_checkpoint_pool->acquire(slot->state_bytes());
-        slot->read_state(state->data(), state->size());
-        slot->state = std::move(state);
-        slot->cold_state = {};
+    // A foreign owner is forked before any cold attachment is published. The
+    // source remains intact if allocation, reading or validation fails.
+    std::unique_ptr<KvmemWindowState> child;
+    if (match->fork) {
+        try {
+            const auto* selected = memory_checkpoint(*history, match->kind);
+            if (!selected) return false;
+            child = fork_memory_history(*history, *selected);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "KVMEM_HISTORY fork failed; replaying prefix: %s\n", error.what());
+            return false;
+        }
     }
-    sequence.window = std::move(*history);
-    history.reset();
+    KvmemWindowState& target = child ? *child : *history;
+    try {
+        for (const auto kind : checkpoint_kinds(target)) {
+            if (target.coverage.policy().enabled && kind != match->kind) continue;
+            auto& slot = memory_checkpoint_slot(target, kind);
+            if (!slot || slot->state || !slot->cold_state.size()) continue;
+            checkpoint_memory_room(child ? *child : sequence.window, slot->state_bytes());
+            auto state = memory_checkpoint_pool->acquire(slot->state_bytes());
+            slot->read_state(state->data(), state->size());
+            slot->state = std::move(state);
+            slot->cold_state = {};
+        }
+    } catch (const std::exception& error) {
+        if (!child) throw;
+        std::fprintf(stderr, "KVMEM_HISTORY child attachment failed; replaying prefix: %s\n", error.what());
+        return false;
+    }
+    if (child) sequence.window = std::move(*child);
+    else {
+        sequence.window = std::move(*history);
+        history.reset();
+    }
     // Cross-turn history reuse replaces the whole window. Republish the current
     // prompt's structural pins so keep survives the restore.
     retain_prompt_spans(sequence, staged.prompt);
