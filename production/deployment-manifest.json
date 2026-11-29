@@ -1,17 +1,17 @@
 {
-  "generated_at": "2026-11-28T20:28:00.335483+00:00",
-  "git_commit": "757d9c1b9fdeb0c7739e1caf49c8230fe5b58181",
-  "config_sha256": "7271bbdd7e6955ae83f5bcf96cb7f5775c8609012873ffca7d942cc8de364f22",
+  "generated_at": "2026-11-29T06:44:14.881880+00:00",
+  "git_commit": "16f87af7a0bb359df8ead504b049dbf1eda868a8",
+  "config_sha256": "5ec16f32c6f961933796c1497fd67c3540e9053dff7e0b97d0acd8f43728b9f0",
   "files": [
     {
-      "path": "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\production\\dspine-production.json",
-      "bytes": 2270,
-      "sha256": "7271bbdd7e6955ae83f5bcf96cb7f5775c8609012873ffca7d942cc8de364f22"
+      "path": "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\production\\dspine-production-prefix.json",
+      "bytes": 2291,
+      "sha256": "5ec16f32c6f961933796c1497fd67c3540e9053dff7e0b97d0acd8f43728b9f0"
     },
     {
-      "path": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86\\ninfer-serve.exe",
-      "bytes": 717692928,
-      "sha256": "aef5ee7f5a6414a01147f8f0c975bb6d13dc030073c7ceae1ff8c7ca4486a641"
+      "path": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86-prefix\\ninfer-serve.exe",
+      "bytes": 717707264,
+      "sha256": "b721b3bf2ebf65b06122dd8333e1fcccf0f1bc63961917fba1c6c05e23979a64"
     },
     {
       "path": "I:\\Bonsai-Project\\Bonsai-App\\models\\dspine-composite\\bonsai2.5-27b-dspine-pq2.ninfer",
@@ -30,14 +30,14 @@
     },
     {
       "path": "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\production\\production_supervisor.py",
-      "bytes": 25293,
-      "sha256": "2eb84b0eb44e8813f06b0f2679ea78e5792b22e524a7028fb22289a73a9afc35"
+      "bytes": 25920,
+      "sha256": "47cdb155021bc46940ee8a46ea721070cefd6a9887a02ccb81799777030d04cb"
     }
   ],
   "engine": {
-    "exe": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86\\ninfer-serve.exe",
+    "exe": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86-prefix\\ninfer-serve.exe",
     "model": "I:\\Bonsai-Project\\Bonsai-App\\models\\dspine-composite\\bonsai2.5-27b-dspine-pq2.ninfer",
-    "cwd": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86",
+    "cwd": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86-prefix",
     "host": "127.0.0.1",
     "port": 8082,
     "stats_port": 18092,
@@ -68,7 +68,7 @@
       "--kvmem-recent-tokens",
       "5120",
       "--kvmem-sessions",
-      "1",
+      "2",
       "--kv-dtype",
       "rk4v4",
       "--device-profile",
@@ -98,7 +98,7 @@
       "--kvmem-score-agg",
       "max",
       "--request-log-jsonl",
-      "I:\\Bonsai-Project\\Bonsai-App\\logs\\requests-8082-dspine.jsonl",
+      "I:\\Bonsai-Project\\Bonsai-App\\logs\\requests-8082-prefix.jsonl",
       "--request-log-max-mib",
       "512",
       "--request-log-keep",
@@ -115,7 +115,7 @@
     "upstream_port": 8082,
     "keepalive_seconds": 15,
     "max_active": 8,
-    "log_jsonl": "I:\\Bonsai-Project\\Bonsai-App\\logs\\proxy-8081.jsonl",
+    "log_jsonl": "I:\\Bonsai-Project\\Bonsai-App\\logs\\proxy-8081-prefix.jsonl",
     "policy": {
       "reasoning_effort": "low",
       "thinking_budget_cap": 8192,
