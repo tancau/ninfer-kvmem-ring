@@ -1,17 +1,17 @@
 {
-  "generated_at": "2026-11-29T06:44:14.881880+00:00",
-  "git_commit": "16f87af7a0bb359df8ead504b049dbf1eda868a8",
-  "config_sha256": "5ec16f32c6f961933796c1497fd67c3540e9053dff7e0b97d0acd8f43728b9f0",
+  "generated_at": "2026-11-29T16:44:25.627045+00:00",
+  "git_commit": "6be6b42a855891d961c39cd9e2c44560fef2132b",
+  "config_sha256": "5c63669cee594fb64b5393e77767f43c10910da9f59b60a946bce6ccdfb50459",
   "files": [
     {
       "path": "I:\\Bonsai-Project\\ninfer-dspine-kvmem\\production\\dspine-production-prefix.json",
       "bytes": 2291,
-      "sha256": "5ec16f32c6f961933796c1497fd67c3540e9053dff7e0b97d0acd8f43728b9f0"
+      "sha256": "5c63669cee594fb64b5393e77767f43c10910da9f59b60a946bce6ccdfb50459"
     },
     {
       "path": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86-prefix\\ninfer-serve.exe",
-      "bytes": 717707264,
-      "sha256": "b721b3bf2ebf65b06122dd8333e1fcccf0f1bc63961917fba1c6c05e23979a64"
+      "bytes": 717709312,
+      "sha256": "fb68ee622f4e34c47ca76d150fdc6a03493c25d4e9993899139e64823917e501"
     },
     {
       "path": "I:\\Bonsai-Project\\Bonsai-App\\models\\dspine-composite\\bonsai2.5-27b-dspine-pq2.ninfer",
@@ -68,7 +68,7 @@
       "--kvmem-recent-tokens",
       "5120",
       "--kvmem-sessions",
-      "2",
+      "4",
       "--kv-dtype",
       "rk4v4",
       "--device-profile",
