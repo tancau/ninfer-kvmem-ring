@@ -93,6 +93,7 @@ struct CudaResidencySummary {
 // counters. Payload H excludes statistics, checkpoint images and native workspace.
 struct KvmemMemorySummary {
     bool enabled = false;
+    bool maintenance_pending = false;
     std::uint32_t selected_tokens = 0, reserve_tokens = 0;
     std::uint64_t host_payload_budget_bytes = 0, host_payload_bytes = 0;
     std::uint64_t disk_payload_budget_bytes = 0, disk_payload_bytes = 0;

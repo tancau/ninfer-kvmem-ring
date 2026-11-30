@@ -242,6 +242,7 @@ void ProgramImpl::release_continuation_slot_best_effort(std::uint32_t index) noe
 void ProgramImpl::retire_continuation_slot(std::uint32_t index) noexcept {
     if (index >= continuation_capacity) { std::terminate(); }
     SequenceState& sequence     = continuation_states[index];
+    sequence.window.drain_pending();
     sequence.execution_frontier = 0;
     sequence.ledger_frontier    = 0;
     sequence.ledger.clear();
@@ -1903,6 +1904,7 @@ void ProgramImpl::ordered_reset(SequenceState& sequence) {
     set_device_i32(io.rope_pos, 0);
     set_device_i32(io.rope_delta, 0);
     if (io.mtp) { set_device_i32(io.mtp->position, 0); }
+    sequence.window.drain_pending();
     sequence.window = {};
     sequence.text_kv_valid           = 0;
     sequence.mtp_kv_valid            = 0;

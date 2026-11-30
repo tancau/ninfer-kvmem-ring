@@ -585,10 +585,13 @@ struct KvmemAppendPreparation {
     }
 };
 
+struct KvmemWindowState;
+
 struct KvmemHistoryPreparation {
     struct Work {
         kvmem::SpillExtent state_source;
         uint64_t state_tag = 0, state_payload_bytes = 0;
+        std::optional<kvmem::HostKvReservation> state_reservation;
         KvmemHostRecord state;
         std::vector<std::uint32_t> ids;
         std::vector<kvmem::HostKvSource> sources;
@@ -600,10 +603,12 @@ struct KvmemHistoryPreparation {
     std::size_t history = 0;
     std::uint64_t generation = 0;
     std::optional<KvmemCheckpointKind> checkpoint;
+    KvmemCheckpointKind selected = KvmemCheckpointKind::Base;
+    std::unique_ptr<KvmemWindowState> fork;
     bool native_ready = false;
     // Workers own only CPU buffers/leases. Cancellation can release the engine
     // transaction while a started read safely drains its independent sources.
-    ~KvmemHistoryPreparation() { ticket.cancel(); }
+    ~KvmemHistoryPreparation();
 };
 
 struct KvmemIdleTransfer {
@@ -693,6 +698,14 @@ struct KvmemWindowState {
     kvmem::StorageTicket pending_window_io;
     // Last member: abort/drain the transaction before its source archive dies.
     std::unique_ptr<kvmem::MemorySession> pending_window;
+    void drain_pending() noexcept {
+        pending_window.reset();
+        if (pending_window_io) {
+            pending_window_io.cancel();
+            try { pending_window_io.wait(); } catch (...) {}
+        }
+        pending_append.reset();
+    }
 };
 inline std::vector<KvmemCheckpointKind> checkpoint_kinds(const KvmemWindowState& window) {
     std::vector<KvmemCheckpointKind> result(kKvmemCheckpointKinds.begin(), kKvmemCheckpointKinds.end());

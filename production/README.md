@@ -4,7 +4,9 @@ Versioned production entrypoint for the local Bonsai 2.5 27B DSpine stack.
 
 ## Components
 
-- `dspine-production.json` — single source of truth for engine, proxy, policy and paths.
+- `dspine-production-prefix.json` — current validated RAM production config for engine, proxy, policy and paths.
+- `dspine-production.json` — original rollback baseline.
+- `P3-PREFIX-REUSE.md` / `P5-SSD-FORK.md` — prefix-fork design, SSD candidate and acceptance evidence.
 - `production_supervisor.py` — PID-scoped start/stop/status, bounded health wait, automatic restart and status publication.
 - `keepalive_proxy.py` — SSE keepalive, OpenAI/Anthropic normalization, bounded concurrency, `/healthz`, `/metrics`, and JSONL request logs.
 - `test_keepalive_proxy.py` — protocol rewrite regression tests.
@@ -39,8 +41,8 @@ The engine and proxy bind to loopback only. The former LAN portproxy on `192.168
 
 ## Logs
 
-- Engine request log: `Bonsai-App\logs\requests-8082-dspine.jsonl`
-- Proxy structured log: `Bonsai-App\logs\proxy-8081.jsonl`
+- Engine request log: `Bonsai-App\logs\requests-8082-prefix.jsonl`
+- Proxy structured log: `Bonsai-App\logs\proxy-8081-prefix.jsonl`
 - Engine stdout/stderr: `Bonsai-App\logs\dspine-engine.*.log`
 - Proxy stdout/stderr: `Bonsai-App\logs\dspine-proxy.*.log`
 
@@ -48,9 +50,9 @@ The engine and proxy bind to loopback only. The former LAN portproxy on `192.168
 
 ```bat
 py -3 -m unittest discover -s "I:\Bonsai-Project\ninfer-dspine-kvmem\production" -p "test_*.py" -v
-py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\production_acceptance.py" --crash-test
-py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\run_quality_eval.py" --name baseline
-py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\performance_ab.py" --name baseline
+py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\production_acceptance.py" --config "I:\Bonsai-Project\ninfer-dspine-kvmem\production\dspine-production-prefix.json" --crash-test
+py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\run_quality_eval.py" --name candidate --config "I:\Bonsai-Project\ninfer-dspine-kvmem\production\dspine-production-prefix.json"
+py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\performance_ab.py" --name candidate --config "I:\Bonsai-Project\ninfer-dspine-kvmem\production\dspine-production-prefix.json"
 py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\compare_performance.py" --baseline baseline.json --candidate candidate.json --out comparison.json
 py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\rule_retention_ab.py" --name baseline
 ```
@@ -66,7 +68,7 @@ For a checked live switch, use `Switch-DSpine-Config.bat [config-path]`. It stop
 Generate a deployment manifest:
 
 ```bat
-py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\generate_manifest.py"
+py -3 -u "I:\Bonsai-Project\ninfer-dspine-kvmem\production\generate_manifest.py" --config "I:\Bonsai-Project\ninfer-dspine-kvmem\production\dspine-production-prefix.json"
 ```
 
 ## Rollback

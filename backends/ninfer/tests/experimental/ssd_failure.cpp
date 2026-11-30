@@ -91,7 +91,7 @@ public:
     ~FileFailure() { armed = false; release(); if (slot) replace(reinterpret_cast<ULONG_PTR>(original)); }
     void arm(bool block = false) {
         std::lock_guard<std::mutex> lock(gate_mutex);
-        hold = block; entered = released = false; armed = true;
+        hold = block; entered = released = false; armed = true; failures = 0;
     }
     bool wait_entered() {
         std::unique_lock<std::mutex> lock(gate_mutex);
@@ -145,14 +145,14 @@ struct Sink final : ninfer::OutputSink {
         if (value.generated_tokens && !notified) { notified = true; first.set_value(); }
     }
 };
-ninfer::PromptInput prompt(bool cold) {
+ninfer::PromptInput prompt(bool cold, const char* session_key = nullptr, int repetitions = 160) {
     ninfer::PromptInput input;
     input.options.enable_thinking = false;
-    input.context_cache.session_key = cold ? "cold-failure" : "hot-peer";
+    input.context_cache.session_key = session_key ? session_key : (cold ? "cold-failure" : "hot-peer");
     ninfer::ChatMessage message;
     message.role = ninfer::ChatRole::User;
     std::string text;
-    if (cold) for (int i = 0; i < 160; ++i)
+    if (cold) for (int i = 0; i < repetitions; ++i)
         text += "The observatory archives pulsars, cosmic rays and distant galaxies. ";
     text += "List 100 numbered facts about astronomy.";
     message.parts.push_back({.kind = ninfer::MessagePartKind::Text, .text = std::move(text)});
@@ -166,10 +166,98 @@ ninfer::RequestOptions request(unsigned output) {
     value.stop.include_model_defaults = false;
     return value;
 }
+
+void foreign_fork_failure_and_cancel(const ninfer::EngineOptions& base) {
+    auto options = base;
+    options.max_concurrency = 1;
+    options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(512);
+    options.kvmem.disk_path = std::filesystem::temp_directory_path() /
+        ("ninfer-ssd-fork-failure-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto source = prompt(false, "fork-source", 32);
+    const auto foreign = prompt(false, "fork-child", 32);
+    const auto cancel_foreign = prompt(false, "fork-cancel", 32);
+    std::vector<std::int32_t> reference;
+    {
+        auto reference_options = options;
+        reference_options.kvmem.disk_bytes = 0;
+        reference_options.kvmem.disk_path.clear();
+        reference_options.kvmem.host_bytes = 512ULL << 20;
+        ninfer::Engine engine(reference_options);
+        const auto result = engine.submit(engine.prepare(foreign), request(32)).wait();
+        reference.assign(result.generated_token_ids.begin(), result.generated_token_ids.end());
+    }
+    FileFailure<true> read_failure;
+    {
+        ninfer::Engine engine(options);
+        const auto first = engine.submit(engine.prepare(source), request(64)).wait();
+        require(first.generated_token_ids.size() == 64, "fork source did not generate");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        bool cold = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto memory = engine.memory_summary().kvmem;
+            cold = memory.disk_payload_bytes > 0 && !memory.maintenance_pending;
+            if (cold) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        require(cold, "foreign fork source never finished SSD spilling");
+
+        const auto hits = engine.memory_summary().kvmem.history_hits;
+        read_failure.arm();
+        const auto fallback = engine.submit(engine.prepare(foreign), request(32)).wait();
+        const auto fallback_tokens = std::vector<std::int32_t>(fallback.generated_token_ids.begin(), fallback.generated_token_ids.end());
+        std::cerr << "SSD_FORK_FALLBACK tokens=" << fallback_tokens.size() << " reference=" << reference.size()
+                  << " exact=" << (fallback_tokens == reference) << " failures=" << read_failure.count()
+                  << " hits=" << hits << "->" << engine.memory_summary().kvmem.history_hits
+                  << " errors=" << engine.memory_summary().kvmem.disk_errors
+                  << " available=" << engine.is_available() << std::endl;
+        require(fallback_tokens.size() == 32 && fallback_tokens == reference &&
+                read_failure.count() == 1 && engine.memory_summary().kvmem.history_hits == hits &&
+                engine.memory_summary().kvmem.disk_errors == 1 && engine.is_available(),
+                "foreign cold-read failure did not fall back exactly without consuming its source");
+
+        const auto cancel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        bool cancel_cold = false;
+        while (std::chrono::steady_clock::now() < cancel_deadline) {
+            const auto memory = engine.memory_summary().kvmem;
+            cancel_cold = memory.disk_payload_bytes > 0 && !memory.maintenance_pending;
+            if (cancel_cold) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        require(cancel_cold, "foreign cancellation source never finished SSD spilling");
+        const auto cancel_hits = engine.memory_summary().kvmem.history_hits;
+        read_failure.arm(true);
+        std::atomic<bool> cancel{false};
+        auto cold_request = engine.submit(engine.prepare(cancel_foreign), request(32));
+        auto cancelled = std::async(std::launch::async, [cold_request = std::move(cold_request), &cancel]() mutable {
+            return cold_request.wait(nullptr, ninfer::CancellationView([&] { return cancel.load(); }));
+        });
+        const bool entered = read_failure.wait_entered();
+        cancel = true;
+        const bool settled = cancelled.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+        read_failure.release(); // always unblock the worker before assertions/future destruction
+        require(entered && settled, "cancelled foreign cold read remained blocked");
+        require(cancelled.get().finish_reason == ninfer::FinishReason::Cancelled &&
+                engine.memory_summary().kvmem.history_hits == cancel_hits,
+                "cancelled foreign cold read published a hit or did not settle as cancelled");
+        const auto before_survival = engine.memory_summary().kvmem.history_hits;
+        const auto survived = engine.submit(engine.prepare(source), request(32)).wait();
+        require(survived.generated_token_ids.size() == 32 && survived.reused_prompt_tokens > 0 &&
+                survived.prefix_reuse_path != ninfer::PrefixReusePath::Root &&
+                survived.prefix_reuse_path != ninfer::PrefixReusePath::SharedStablePrefix &&
+                engine.memory_summary().kvmem.history_hits == before_survival + 1 &&
+                engine.is_available() && engine.memory_summary().kvmem.disk_errors == 1,
+                "foreign cold-read cancellation damaged its source's private reuse or Engine");
+        std::cout << "SSD_FORK_FAILURE read_fallback=1 cancel=1 source_survived=1" << std::endl;
+    }
+    require(std::filesystem::is_empty(options.kvmem.disk_path), "foreign fork failure leaked its spill file");
+    std::filesystem::remove(options.kvmem.disk_path);
+}
 }
 int main(int argc, char** argv) {
     try {
-        require(argc == 2, "artifact");
+        require(argc == 2 || (argc == 3 && std::string(argv[2]) == "foreign-only"),
+                "artifact [foreign-only]");
+        const bool foreign_only = argc == 3;
         cold_rewrite_peer_progress();
         const auto promotion_path = std::filesystem::current_path() / "promotion-spill";
         require(std::filesystem::is_empty(promotion_path), "promotion leaked its spill file");
@@ -196,6 +284,11 @@ int main(int argc, char** argv) {
         options.kvmem.disk_bytes = 1024ULL << 20;
         options.kvmem.disk_path = std::filesystem::temp_directory_path() /
             ("ninfer-ssd-failure-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        if (foreign_only) {
+            foreign_fork_failure_and_cancel(options);
+            std::cout << "SSD_FORK_FAILURE PASS" << std::endl;
+            return 0;
+        }
         WriteFailure failure;
         {
             ninfer::Engine engine(options);
@@ -254,6 +347,7 @@ int main(int argc, char** argv) {
                     "storage cancellation damaged the peer or Engine");
             std::cout << "SSD_CANCEL peer_tokens_while_io_blocked=" << advanced << " PASS" << std::endl;
         }
+        foreign_fork_failure_and_cancel(options);
         require(std::filesystem::is_empty(options.kvmem.disk_path), "failure path leaked its spill file");
         std::filesystem::remove(options.kvmem.disk_path);
         std::cout << "SSD_FAILURE PASS" << std::endl;

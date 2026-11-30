@@ -10,6 +10,8 @@ ninja -j10 -C "%BUILD%" ninfer-serve
 if errorlevel 1 ( echo [ERR] build failed & exit /b 1 )
 if not exist "%OUT%" mkdir "%OUT%"
 copy /Y "%BUILD%\apps\ninfer-serve.exe" "%OUT%\ninfer-serve.exe"
+if errorlevel 1 ( echo [ERR] executable copy failed & exit /b 1 )
 copy /Y "I:\Bonsai-Project\Bonsai-App\engines\dspine-sm86\*.dll" "%OUT%\"
+if errorlevel 1 ( echo [ERR] runtime DLL copy failed & exit /b 1 )
 echo Built: %OUT%\ninfer-serve.exe
 exit /b 0

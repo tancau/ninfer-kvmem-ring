@@ -3362,7 +3362,8 @@ private:
                 if (!stopping_ && pending_.empty()) {
                     bool active = materializing_.has_value();
                     if constexpr (requires { instance_.program->memory_maintenance_pending(); })
-                        active = active || instance_.program->memory_maintenance_pending();
+                        if (!suspended_.load(std::memory_order_acquire))
+                            active = active || instance_.program->memory_maintenance_pending();
                     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                         active = active || slots_[lane] != nullptr;
                     }

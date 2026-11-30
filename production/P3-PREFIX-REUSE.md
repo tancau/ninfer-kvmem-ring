@@ -25,8 +25,9 @@ the native context cache:
 - Own-session lookup remains first and unchanged.
 - A different named owner is considered only for a current user Query, with
   automatic sharing enabled, at least two retained sessions, one active lane,
-  and RAM-backed KVMem. SSD forks and multi-lane source pinning are deliberately
-  deferred.
+  and RAM-backed KVMem in the validated production configuration. The separate
+  transactional SSD-capable candidate is documented in `P5-SSD-FORK.md`;
+  multi-lane source pinning remains deferred.
 - A hit still requires complete token/media/position identity, native state,
   archive coverage, and Query-replay validation.
 - The child receives a fresh session identity, independent mean/selector state,
@@ -53,7 +54,9 @@ replaced.
 ## Build notes
 
 The independent `sm86` candidate is `dspine-sm86-prefix/ninfer-serve.exe` with
-SHA-256 `fb68ee622f4e34c47ca76d150fdc6a03493c25d4e9993899139e64823917e501`.
+SHA-256 `d11197419e7e1db3e21ef7d8d842a9de0d9e7bd45da6dc178ffb9032603be7b3`.
+It includes the default-off transactional SSD fork path documented in
+`P5-SSD-FORK.md`; the validated production configuration remains RAM-only.
 The original production binary and DLL checksums remained unchanged.
 
 Two pre-existing source/header mismatches had to be repaired to build the

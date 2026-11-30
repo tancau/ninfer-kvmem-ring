@@ -20,6 +20,8 @@ std::uint32_t valid_columns(std::uint32_t logical_page, std::uint32_t frontier) 
 }
 } // namespace
 
+KvmemHistoryPreparation::~KvmemHistoryPreparation() { ticket.cancel(); }
+
 // This bridge borrows Program's existing native pool, address space, stream and
 // reservation. It owns no device allocator. Its lifetime is one safe boundary;
 // durable history and versions travel with SequenceState.
@@ -1109,10 +1111,46 @@ void ProgramImpl::progress_checkpoint_coverage(KvmemWindowState& window, bool fo
     if(!window.coverage.policy().enabled) return;
     std::vector<kvmem::CheckpointInfo> fixed_info;
     for(const auto& record:window.checkpoints) fixed_info.push_back(record.checkpoint_info());
+    const auto* transaction = std::get_if<MaterializationTransaction>(&context_transaction_);
+    std::uint64_t restoring = 0;
+    if (transaction && transaction->destination.value < requests.size()) {
+        const auto& prefill = requests[transaction->destination.value].prefill;
+        if (prefill) restoring = prefill->memory_restore_generation;
+    }
+    const auto prepared_owner = [&]() -> const KvmemWindowState* {
+        if (!transaction || !transaction->memory_history) return nullptr;
+        const auto& prepared = *transaction->memory_history;
+        if (prepared.fork) return prepared.fork.get();
+        if (prepared.history < memory_histories.size()) {
+            const auto& history = memory_histories[prepared.history];
+            if (history && history->stamp.session.id == prepared.generation) return &*history;
+        }
+        return nullptr;
+    };
+    if (restoring)
+        for (const auto& history : memory_histories)
+            if (history && history->stamp.session.id == restoring)
+                for (const auto kind : checkpoint_kinds(*history))
+                    if (const auto* checkpoint = memory_checkpoint(*history, kind))
+                        fixed_info.push_back({checkpoint->prefix.size(), kvmem::CheckpointPurpose::None,
+                                              checkpoint, checkpoint->state_bytes() + checkpoint->metadata_bytes()});
+    if (const auto* owner = prepared_owner())
+        for (const auto kind : checkpoint_kinds(*owner))
+            if (kind == transaction->memory_history->selected)
+                if (const auto* checkpoint = memory_checkpoint(*owner, kind))
+                    fixed_info.push_back({checkpoint->prefix.size(), kvmem::CheckpointPurpose::None,
+                                          checkpoint, checkpoint->state_bytes() + checkpoint->metadata_bytes()});
     window.coverage.prune(fixed_info);
     const auto fixed = [&](const KvmemPrefixCheckpoint* cp) {
         for(const auto& lane:continuation_states) for(const auto kind:kKvmemCheckpointKinds)
             if(memory_checkpoint(lane.window,kind)==cp) return true;
+        if (const auto* owner = prepared_owner())
+            if (memory_checkpoint(*owner, transaction->memory_history->selected) == cp) return true;
+        if (restoring)
+            for (const auto& history : memory_histories)
+                if (history && history->stamp.session.id == restoring)
+                    for (const auto kind : checkpoint_kinds(*history))
+                        if (memory_checkpoint(*history, kind) == cp) return true;
         return false;
     };
     if(memory_coverage_transfer) {
@@ -1125,6 +1163,9 @@ void ProgramImpl::progress_checkpoint_coverage(KvmemWindowState& window, bool fo
         };
         for(const auto& lane:continuation_states) contains(lane.window);
         for(const auto& history:memory_histories) if(history) contains(*history);
+        if (const auto* transaction = std::get_if<MaterializationTransaction>(&context_transaction_);
+            transaction && transaction->memory_history && transaction->memory_history->fork)
+            contains(*transaction->memory_history->fork);
         if(pending.ticket.status()==kvmem::StorageTaskStatus::Complete && owned &&
                 pending.checkpoint->state==pending.source && !fixed(pending.checkpoint.get())) {
             pending.checkpoint->cold_state=std::move(pending.destination);
@@ -1180,12 +1221,10 @@ void ProgramImpl::checkpoint_memory_room(KvmemWindowState& window,size_t bytes,b
     if(!optional) {
         if(memory_idle_transfer) {
             // The idle and active paths share the one checkpoint writer. A
-            // required capture may drain it, without immediately starting a
-            // second write that would keep the released pinned image leased.
-            const bool requested=std::exchange(memory_idle_requested,false);
+            // required capture may drain it; progress_memory_storage decides
+            // whether another write is admissible or a failed request stays off.
             try { memory_idle_transfer->ticket.wait(); } catch(...) {}
             (void)progress_memory_storage();
-            memory_idle_requested=memory_idle_requested || requested;
             memory_checkpoint_pool->trim();
         }
         if(memory_coverage_transfer) { try { memory_coverage_transfer->ticket.wait(); } catch(...) {} }
@@ -1620,8 +1659,22 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
                                         bool preserve_view, bool allow_pending, bool resident_native) {
     auto& window = sequence.window;
     const auto frontier = static_cast<std::uint32_t>(checkpoint.prefix.size());
+    if (kvmem_options.verify_transfers) {
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=restore-enter frontier=%u text=%u mtp=%u ledger=%zu archive=%zu versions=%zu\n",
+                     frontier, sequence.text_kv_valid, sequence.mtp_kv_valid, sequence.ledger.size(),
+                     window.archive.size(), window.host_versions.size());
+        std::fflush(stderr);
+    }
     WindowMemoryBackend backend(*this, sequence, sequence.text_kv_valid);
+    if (kvmem_options.verify_transfers) {
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=backend-created frontier=%u\n", frontier);
+        std::fflush(stderr);
+    }
     const auto descriptor = backend.descriptor();
+    if (kvmem_options.verify_transfers) {
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=descriptor-created frontier=%u\n", frontier);
+        std::fflush(stderr);
+    }
     const kvmem::CheckpointIdentity expected{descriptor.identity, descriptor.layout, checkpoint.identity.stamp};
     if (!checkpoint.identity.compatible_with(expected) ||
         !(checkpoint.identity.stamp.session == window.stamp.session) ||
@@ -1629,6 +1682,10 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
         !std::equal(checkpoint.prefix.begin(), checkpoint.prefix.end(), sequence.ledger.begin()) ||
         !checkpoint.prefix_identity.prefix_equals(sequence.prefix_identity, frontier)) {
         throw std::logic_error("KVMem rejected a stale query checkpoint before mutation");
+    }
+    if (kvmem_options.verify_transfers) {
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=identity-checked frontier=%u\n", frontier);
+        std::fflush(stderr);
     }
     const auto bytes = state_images->host_layout().image_bytes;
     // All prefix records were made durable at capture. Query appends cannot alter
@@ -1640,8 +1697,16 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
             throw std::logic_error("KVMem checkpoint has an incomplete native prefix");
         }
     }
+    if (kvmem_options.verify_transfers) {
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=archive-checked frontier=%u pages=%u\n", frontier, pages);
+        std::fflush(stderr);
+    }
     if(checkpoint.graph.accepted_through!=frontier || checkpoint.graph.block_tokens!=page_tokens)
         throw std::logic_error("KVMem checkpoint graph has a different accepted prefix");
+    if (kvmem_options.verify_transfers) {
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=graph-checked frontier=%u state=%d\n", frontier, int(bool(checkpoint.state)));
+        std::fflush(stderr);
+    }
     if (!checkpoint.state) {
         checkpoint_memory_room(sequence.window, bytes);
         auto loaded = memory_checkpoint_pool->acquire(bytes);
@@ -1650,6 +1715,8 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
         mutable_checkpoint.state = std::move(loaded);
         mutable_checkpoint.cold_state = {};
     }
+    if (kvmem_options.verify_transfers)
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=prefix-validated frontier=%u\n", frontier);
     auto restored_graph=checkpoint.graph;
     restored_graph.set_messages(window.request_messages);
     auto restored_feedback=window.feedback;
@@ -1690,6 +1757,8 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
         clamp_masked_draft_floor(sequence);
     }
     if (backend_kv_pages) { sequence.mtp_kv_valid = frontier; sequence.mtp_draft_count = 0; }
+    if (kvmem_options.verify_transfers)
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=metadata-restored frontier=%u\n", frontier);
     ++window.stamp.execution_history;
     state_store->begin_active_overwrite(sequence.state.write);
     std::array<const std::byte*, 1> host{static_cast<const std::byte*>(checkpoint.state->data())};
@@ -1697,6 +1766,7 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
         state_store->physical_slot(sequence.state.write), compute_streams);
     device.synchronize();
     if (kvmem_options.verify_transfers) {
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=state-copied frontier=%u\n", frontier);
         PinnedHostBuffer verify(bytes);
         std::memset(verify.data(), 0, bytes);
         std::array<std::byte*, 1> destination{static_cast<std::byte*>(verify.data())};
@@ -1707,6 +1777,8 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
             throw std::logic_error("KVMem query StateImage restore changed native bytes");
         }
     }
+    if (kvmem_options.verify_transfers)
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=memory-session-begin frontier=%u resident=%u\n", frontier, unsigned(resident_native));
     if (preserve_view || !window.query_tokens || window.query_tokens!=window.query_end-window.query_begin) {
         auto restored = std::make_shared<WindowMemoryBackend>(*this, sequence, frontier, resident_native);
         kvmem::MemorySession session(restored);
@@ -1724,6 +1796,8 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
     } else {
         prepare_window(sequence, frontier, frontier, true, allow_pending,kvmem::SelectionReason::Query);
     }
+    if (kvmem_options.verify_transfers)
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=memory-session-end frontier=%u\n", frontier);
     sequence.tail_hidden_valid = true;
 }
 
@@ -1752,10 +1826,10 @@ std::optional<KvmemHistoryMatch> ProgramImpl::memory_restorable_history(const Pr
             const bool own = history->session_key == prompt.context_cache.session_key;
             if (pass == 0 && !own) continue;
             if (pass == 1) {
-                // The first shared-prefix release is RAM-only and single-lane.
-                // SSD forks and cross-lane source pinning need broader transactions.
+                // Shared prefixes remain single-lane; cold sources are prepared
+                // transactionally before any native state is overwritten.
                 if (own || max_concurrency != 1 || kvmem_options.retained_sessions < 2 ||
-                    kvmem_options.disk_bytes || !prompt.context_cache.session_key ||
+                    !prompt.context_cache.session_key ||
                     !prompt.context_cache.allow_engine_automatic_shared_prefixes ||
                     !history->session_key || !prompt.memory_query || !prompt.memory_query->count) continue;
             }
@@ -1780,7 +1854,9 @@ std::optional<KvmemHistoryMatch> ProgramImpl::memory_restorable_history(const Pr
                 const auto pages = kv_pages_for_tokens(frontier);
                 bool complete = frontier && checkpoint.state_bytes() &&
                     checkpoint.state_bytes() == state_images->host_layout().image_bytes &&
-                    (pass == 0 || checkpoint.state) &&
+                    (checkpoint.state || checkpoint.cold_state) &&
+                    checkpoint.identity.stamp.session == history->stamp.session &&
+                    checkpoint.graph.accepted_through == frontier &&
                     frontier == checkpoint.identity.stamp.frontier && history->statistics && history->selector &&
                     history->statistics_frontier >= frontier && history->archive.size() >= pages &&
                     history->host_versions.size() >= pages;
@@ -1915,87 +1991,155 @@ std::unique_ptr<KvmemWindowState> ProgramImpl::fork_memory_history(
 }
 
 bool ProgramImpl::prepare_memory_materialization(MaterializationTransaction& transaction) {
-    if (!memory_io || !kvmem_options.disk_bytes) return true;
+    if (!kvmem_options.disk_bytes) return true;
     auto& staged = *requests[transaction.destination.value].prefill;
     if (!staged.memory_restore_frontier || !staged.memory_restore_generation) return true;
-    if (transaction.memory_history && !transaction.memory_history->ticket.ready()) return false;
-    const auto match = memory_restorable_history(staged.prompt);
-    if (!match || match->frontier != staged.memory_restore_frontier ||
-        memory_histories[match->history]->stamp.session.id != staged.memory_restore_generation) {
-        transaction.memory_history.reset();
-        return true; // ordinary quoted-prefix replay remains the fallback
-    }
-    auto& history = *memory_histories[match->history];
-    if (match->fork) return true; // the retained source stays immutable; child preparation happens at restore
     auto& pending = transaction.memory_history;
     try {
-        if (pending) {
-            if (pending->history != match->history || pending->generation != history.stamp.session.id)
-                throw std::logic_error("prepared SSD history changed owner");
-            if (pending->native_ready) return true;
-            if (!pending->ticket.ready()) return false;
+        if (!pending) {
+            const auto match = memory_restorable_history(staged.prompt);
+            if (!match || match->frontier != staged.memory_restore_frontier ||
+                memory_histories[match->history]->stamp.session.id != staged.memory_restore_generation) {
+                staged.memory_restore_generation = 0;
+                return true;
+            }
+            const auto& source = *memory_histories[match->history];
+            pending = std::make_unique<KvmemHistoryPreparation>();
+            pending->history = match->history;
+            pending->generation = source.stamp.session.id;
+            pending->selected = match->kind;
+            if (match->fork && kvmem_options.disk_bytes) {
+                // The active reservation covers the child's worst-case history.
+                // Keep the retained source and distinct cold extents inside H too.
+                const auto* checkpoint = memory_checkpoint(source, match->kind);
+                if (!checkpoint) throw std::logic_error("foreign KVMem checkpoint disappeared");
+                std::uint64_t required = transaction.plan
+                    ? transaction.plan->impl_->memory_payload_reservation : 0;
+                for (const auto& active : requests) required += active.memory_payload_reservation;
+                if (memory_idle_transfer) required += memory_idle_transfer->work->destination.size();
+                if (memory_coverage_transfer) required += memory_coverage_transfer->destination.size();
+                const auto full_pages = match->frontier / page_tokens;
+                const auto tail = (match->frontier - 1) / page_tokens;
+                for (std::size_t page = 0; page < source.archive.size(); ++page) {
+                    const bool selected = std::find(checkpoint->resident_pages.begin(),
+                        checkpoint->resident_pages.end(), page) != checkpoint->resident_pages.end();
+                    const bool shared = page < full_pages && page != tail &&
+                        (!selected || source.archive[page].resident_bytes());
+                    if (!shared) required += source.archive[page].size();
+                }
+                std::unordered_set<const void*> cold;
+                for (const auto kind : checkpoint_kinds(source))
+                    if (const auto* cp = memory_checkpoint(source, kind);
+                        cp && cp->cold_state && cold.insert(cp->cold_state.storage_identity()).second)
+                        required += cp->cold_state.size();
+                if (required > memory_retained_budget)
+                    throw std::runtime_error("fork cannot retain its source within the payload budget");
+                pending->fork = fork_memory_history(source, *checkpoint);
+                pending->fork->session_key = staged.prompt.context_cache.session_key;
+                pending->fork->update_session_index = staged.prompt.context_cache.update_session_index;
+                if (kvmem_options.verify_transfers)
+                    std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=fork-created frontier=%u cold=%d\n",
+                                 match->frontier, int(!checkpoint->state));
+            }
+        }
+        if (pending->native_ready) return true;
+        if (!memory_io || !kvmem_options.disk_bytes) return true;
+        if (pending->ticket && !pending->ticket.ready()) return false;
+        if (pending->ticket) {
             pending->ticket.wait();
             auto& work = *pending->work;
+            if (!pending->fork) {
+                const auto& source = memory_histories.at(pending->history);
+                if (!source || source->stamp.session.id != pending->generation) {
+                    pending.reset();
+                    staged.memory_restore_generation = 0;
+                    return true;
+                }
+            }
+            auto* history = pending->fork ? pending->fork.get() : &*memory_histories.at(pending->history);
             if (pending->checkpoint) {
-                auto& checkpoint = memory_checkpoint_slot(history, *pending->checkpoint);
+                auto& slot = memory_checkpoint_slot(*history, *pending->checkpoint);
+                auto checkpoint = slot;
                 if (!checkpoint || checkpoint->state || checkpoint->state_bytes() != work.state.size())
                     throw std::logic_error("prepared state image changed before publication");
-                // Preparation precedes continuation binding; admit against the retained owner.
-                checkpoint_memory_room(history,work.state.size());
+                checkpoint_memory_room(*history, work.state.size());
+                if (memory_checkpoint_slot(*history, *pending->checkpoint) != checkpoint)
+                    throw std::logic_error("prepared checkpoint was pruned before publication");
                 auto state = memory_checkpoint_pool->acquire(work.state.size());
                 std::memcpy(state->data(), work.state.data(), work.state.size());
-                if(kvmem_options.verify_transfers && checkpoint->cold_tag)
-                    std::fprintf(stderr,"KVMEM_COVERAGE_TIER read_bytes=%zu frontier=%zu\n",work.state.size(),checkpoint->prefix.size());
+                if (kvmem_options.verify_transfers)
+                    std::fprintf(stderr, "KVMEM_COVERAGE_TIER read_bytes=%zu frontier=%zu fork=%u\n",
+                                 work.state.size(), checkpoint->prefix.size(), unsigned(bool(pending->fork)));
                 checkpoint->state = std::move(state);
                 checkpoint->cold_state = {};
-                pending.reset();
+                if (kvmem_options.verify_transfers)
+                    std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=state-published bytes=%zu\n", work.state.size());
+                pending->checkpoint.reset();
+                pending->work.reset();
+                pending->ticket = {};
             } else {
                 for (std::size_t i = 0; i < work.ids.size(); ++i)
-                    if (work.records[i]) history.archive.at(work.ids[i]) = std::move(work.records[i]);
+                    if (work.records[i]) {
+                        work.records[i].seal();
+                        history->archive.at(work.ids[i]) = std::move(work.records[i]);
+                    }
                 pending->native_ready = true;
+                if (kvmem_options.verify_transfers)
+                    std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=kv-published pages=%zu\n", work.ids.size());
                 return true; // leases retain prepared RAM until GPU restoration
             }
         }
-        for (const auto kind : checkpoint_kinds(history)) {
-            if (history.coverage.policy().enabled && kind != match->kind) continue;
-            const auto* checkpoint = memory_checkpoint(history, kind);
+        if (!pending->fork) {
+            const auto& source = memory_histories.at(pending->history);
+            if (!source || source->stamp.session.id != pending->generation) {
+                pending.reset();
+                staged.memory_restore_generation = 0;
+                return true;
+            }
+        }
+        auto* history = pending->fork ? pending->fork.get() : &*memory_histories.at(pending->history);
+        for (const auto kind : checkpoint_kinds(*history)) {
+            if ((pending->fork || history->coverage.policy().enabled) && kind != pending->selected) continue;
+            const auto* checkpoint = memory_checkpoint(*history, kind);
             if (!checkpoint || checkpoint->state || !checkpoint->cold_state.size()) continue;
-            // A cancelled read may still own this bounded CPU buffer. Let it
-            // drain without turning the next cache hit into an allocation error.
             if (memory_state_staging.charged_bytes()) return false;
-            auto prepared = std::make_unique<KvmemHistoryPreparation>();
-            prepared->history = match->history;
-            prepared->generation = history.stamp.session.id;
-            prepared->checkpoint = kind;
-            prepared->work = std::make_shared<KvmemHistoryPreparation::Work>();
-            prepared->work->state_source = checkpoint->cold_state;
-            prepared->work->state_tag = checkpoint->cold_tag;
-            prepared->work->state_payload_bytes = checkpoint->state_bytes();
-            prepared->ticket = memory_io->submit(checkpoint->state_bytes(),
-                [work = prepared->work, storage = memory_state_staging]() mutable {
-                    work->state = storage.allocate(work->state_payload_bytes);
-                    if(work->state_tag) kvmem::read_checkpoint_image(work->state_source,work->state_tag,{{work->state.writable_data(),work->state.size()}});
-                    else work->state_source.read(0, work->state.writable_data(), work->state.size());
+            pending->checkpoint = kind;
+            pending->work = std::make_shared<KvmemHistoryPreparation::Work>();
+            auto work = pending->work;
+            work->state_source = checkpoint->cold_state;
+            work->state_tag = checkpoint->cold_tag;
+            work->state_payload_bytes = checkpoint->state_bytes();
+            work->state_reservation = memory_state_staging.reserve(work->state_payload_bytes);
+            if (kvmem_options.verify_transfers)
+                std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=state-submit frontier=%zu bytes=%zu\n",
+                             checkpoint->prefix.size(), work->state_payload_bytes);
+            pending->ticket = memory_io->submit(checkpoint->state_bytes(),
+                [work]() mutable {
+                    work->state = work->state_reservation->allocate(work->state_payload_bytes);
+                    if (work->state_tag)
+                        kvmem::read_checkpoint_image(work->state_source, work->state_tag,
+                                                     {{work->state.writable_data(), work->state.size()}});
+                    else
+                        work->state_source.read(0, work->state.writable_data(), work->state.size());
                 });
-            pending = std::move(prepared);
             return false;
         }
-        auto prepared = std::make_unique<KvmemHistoryPreparation>();
-        prepared->history = match->history;
-        prepared->generation = history.stamp.session.id;
-        prepared->work = std::make_shared<KvmemHistoryPreparation::Work>();
-        auto& work = *prepared->work;
-        const auto& checkpoint = *memory_checkpoint(history, match->kind);
+        pending->work = std::make_shared<KvmemHistoryPreparation::Work>();
+        auto work = pending->work;
+        const auto& checkpoint = *memory_checkpoint(*history, pending->selected);
         for (const auto id : checkpoint.resident_pages) {
-            work.ids.push_back(static_cast<std::uint32_t>(id));
-            work.sources.push_back(history.archive.at(id).source());
+            work->ids.push_back(static_cast<std::uint32_t>(id));
+            work->sources.push_back(history->archive.at(id).source());
         }
-        work.records.resize(work.ids.size());
-        work.leases.resize(work.ids.size());
+        work->records.resize(work->ids.size());
+        work->leases.resize(work->ids.size());
         const auto stride = text_host_kv_page_stride + backend_host_kv_page_stride;
-        const auto tail = (match->frontier - 1) / page_tokens;
-        prepared->ticket = memory_io->submit(work.ids.size() * stride,
-            [work = prepared->work, storage = memory_payload_storage, stride, tail]() mutable {
+        const auto tail = (staged.memory_restore_frontier - 1) / page_tokens;
+        if (kvmem_options.verify_transfers)
+            std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=kv-submit pages=%zu stride=%zu\n",
+                         work->ids.size(), stride);
+        pending->ticket = memory_io->submit(work->ids.size() * stride,
+            [work, storage = memory_payload_storage, stride, tail]() mutable {
                 for (std::size_t i = 0; i < work->ids.size(); ++i) {
                     auto source = work->sources[i].lease();
                     if (source.data() && work->ids[i] != tail) {
@@ -2009,12 +2153,9 @@ bool ProgramImpl::prepare_memory_materialization(MaterializationTransaction& tra
                 }
                 work->sources.clear();
             });
-        pending = std::move(prepared);
         return false;
     } catch (const std::exception& error) {
-        // Keep the original history valid. Recompute the already quoted prefix
-        // using its reserved service budget if an optional cache read fails.
-        std::fprintf(stderr, "KVMEM_HISTORY SSD preparation failed; replaying prefix: %s\n", error.what());
+        std::fprintf(stderr, "KVMEM_HISTORY preparation failed; replaying prefix: %s\n", error.what());
         pending.reset();
         staged.memory_restore_generation = 0;
         return true;
@@ -2023,53 +2164,98 @@ bool ProgramImpl::prepare_memory_materialization(MaterializationTransaction& tra
 
 bool ProgramImpl::restore_memory_history(SequenceState& sequence, RequestControl::Prefill& staged) {
     const auto started = Clock::now();
-    const auto match = memory_restorable_history(staged.prompt);
-    if (!match) return false;
-    auto& history = memory_histories[match->history];
-    const auto frontier = std::optional<std::uint32_t>(match->frontier);
-    if (*frontier != staged.memory_restore_frontier ||
-        staged.memory_restore_generation != history->stamp.session.id) return false;
-    // A foreign owner is forked before any cold attachment is published. The
-    // source remains intact if allocation, reading or validation fails.
+    auto* materialization = std::get_if<MaterializationTransaction>(&context_transaction_);
+    auto* prepared = materialization ? materialization->memory_history.get() : nullptr;
+    KvmemCheckpointKind kind = KvmemCheckpointKind::Base;
+    bool fork = false;
+    std::optional<std::uint32_t> frontier;
+    KvmemWindowState* target = nullptr;
+    KvmemWindowState* consumed_source = nullptr;
+    std::optional<std::size_t> consumed_index;
     std::unique_ptr<KvmemWindowState> child;
-    if (match->fork) {
-        try {
-            const auto* selected = memory_checkpoint(*history, match->kind);
-            if (!selected) return false;
-            child = fork_memory_history(*history, *selected);
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "KVMEM_HISTORY fork failed; replaying prefix: %s\n", error.what());
-            return false;
+    if (kvmem_options.disk_bytes) {
+        if (!prepared || !prepared->native_ready ||
+            prepared->generation != staged.memory_restore_generation) return false;
+        kind = prepared->selected;
+        fork = bool(prepared->fork);
+        frontier = staged.memory_restore_frontier;
+        if (fork) {
+            child = std::move(prepared->fork);
+            target = child.get();
+        } else {
+            consumed_index = prepared->history;
+            auto& source = memory_histories.at(*consumed_index);
+            if (!source) return false;
+            consumed_source = &*source;
+            if (consumed_source->stamp.session.id != prepared->generation) return false;
+            target = consumed_source;
+        }
+    } else {
+        const auto match = memory_restorable_history(staged.prompt);
+        if (!match) return false;
+        auto& history = memory_histories[match->history];
+        frontier = match->frontier;
+        if (*frontier != staged.memory_restore_frontier ||
+            staged.memory_restore_generation != history->stamp.session.id) return false;
+        kind = match->kind;
+        fork = match->fork;
+        if (fork) {
+            try {
+                const auto* selected = memory_checkpoint(*history, kind);
+                if (!selected) return false;
+                child = fork_memory_history(*history, *selected);
+                target = child.get();
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "KVMEM_HISTORY fork failed; replaying prefix: %s\n", error.what());
+                return false;
+            }
+        } else {
+            consumed_index = match->history;
+            consumed_source = &*history;
+            target = consumed_source;
         }
     }
-    KvmemWindowState& target = child ? *child : *history;
-    try {
-        for (const auto kind : checkpoint_kinds(target)) {
-            if (target.coverage.policy().enabled && kind != match->kind) continue;
-            auto& slot = memory_checkpoint_slot(target, kind);
-            if (!slot || slot->state || !slot->cold_state.size()) continue;
-            checkpoint_memory_room(child ? *child : sequence.window, slot->state_bytes());
-            auto state = memory_checkpoint_pool->acquire(slot->state_bytes());
-            slot->read_state(state->data(), state->size());
-            slot->state = std::move(state);
-            slot->cold_state = {};
-        }
-    } catch (const std::exception& error) {
-        if (!child) throw;
-        std::fprintf(stderr, "KVMEM_HISTORY child attachment failed; replaying prefix: %s\n", error.what());
+    const auto valid_target = [&](const KvmemWindowState& window) {
+        const auto* checkpoint = memory_checkpoint(window, kind);
+        const auto pages = kv_pages_for_tokens(*frontier);
+        if (!checkpoint || !checkpoint->state || !*frontier || *frontier >= staged.prompt.token_ids.size() ||
+            checkpoint->prefix.size() != *frontier || pages > window.archive.size() ||
+            pages > window.host_versions.size() || !window.statistics || !window.selector ||
+            checkpoint->identity.stamp.session != window.stamp.session ||
+            checkpoint->identity.stamp.frontier != *frontier ||
+            checkpoint->graph.accepted_through != *frontier ||
+            !std::equal(checkpoint->prefix.begin(), checkpoint->prefix.end(), staged.prompt.token_ids.begin()) ||
+            !checkpoint->prefix_identity.matches(staged.prompt, *frontier)) return false;
+        for (std::uint32_t page = 0; page < pages; ++page)
+            if (!window.archive[page] || window.host_versions[page] < valid_columns(page, *frontier)) return false;
+        return true;
+    };
+    if (!target || !valid_target(*target)) {
+        staged.memory_restore_generation = 0;
         return false;
     }
+    if (kvmem_options.verify_transfers)
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=validated frontier=%u fork=%u\n", *frontier, unsigned(fork));
+    sequence.window.drain_pending();
     if (child) sequence.window = std::move(*child);
-    else {
-        sequence.window = std::move(*history);
-        history.reset();
+    else if (consumed_source) {
+        sequence.window = std::move(*consumed_source);
+        memory_histories.at(*consumed_index).reset();
+    } else {
+        throw std::logic_error("KVMem history restore has no owned target window");
+    }
+    if (kvmem_options.verify_transfers) {
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=moved frontier=%u fork=%u\n", *frontier, unsigned(fork));
+        std::fflush(stderr);
     }
     // Cross-turn history reuse replaces the whole window. Republish the current
     // prompt's structural pins so keep survives the restore.
     retain_prompt_spans(sequence, staged.prompt);
     auto& window = sequence.window;
     const bool same_query = memory_user_already_evaluated(staged.prompt, *frontier);
-    auto checkpoint = memory_checkpoint_slot(window, match->kind);
+    auto checkpoint = memory_checkpoint_slot(window, kind);
+    if (!checkpoint)
+        throw std::logic_error("KVMem restored history lost its selected checkpoint");
     window.coverage.touch(checkpoint.get());
     // The previous Program address-space lease has been released. These IDs
     // must never be treated as resident in the new native address space.
@@ -2092,11 +2278,20 @@ bool ProgramImpl::restore_memory_history(SequenceState& sequence, RequestControl
     // native allocation frontier; force-selection creates only B resident rows.
     sequence.text_kv_valid = *frontier;
     if (backend_kv_pages) sequence.mtp_kv_valid = *frontier;
-    auto* materialization = std::get_if<MaterializationTransaction>(&context_transaction_);
-    const bool resident_native = materialization && materialization->memory_history &&
-        materialization->memory_history->native_ready;
+    // Forked pages are COW aliases; let MemorySession revalidate their tier
+    // instead of treating them as exclusively owned native resident pages.
+    const bool resident_native = prepared && prepared->native_ready && !fork;
+    if (kvmem_options.verify_transfers) {
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=restore-begin frontier=%u resident=%u checkpoint=%p state=%p\n",
+                     *frontier, unsigned(resident_native), static_cast<const void*>(checkpoint.get()),
+                     static_cast<const void*>(checkpoint->state.get()));
+        std::fflush(stderr);
+    }
     restore_memory_prefix(sequence, *checkpoint, true, false, resident_native);
-    if (resident_native) materialization->memory_history.reset();
+    if (kvmem_options.verify_transfers)
+        std::fprintf(stderr, "KVMEM_HISTORY_PREP stage=restore-end frontier=%u\n", *frontier);
+    if (prepared) materialization->memory_history.reset();
+    staged.memory_restore_generation = 0;
 
     // A pre-Query checkpoint already owns an uncommitted round whose scores
     // are the preceding committed history. Reuse it when editing that Query.
@@ -2154,14 +2349,14 @@ bool ProgramImpl::restore_memory_history(SequenceState& sequence, RequestControl
         // An exact replay can start at the input capture boundary, so prefill
         // will not cross it again. Keep the restored complete state for repeats
         // and cancellation recovery; restoring does not consume its payload.
-        memory_checkpoint_slot(window, match->kind) = std::move(checkpoint);
+        memory_checkpoint_slot(window, kind) = std::move(checkpoint);
     staged.base = *frontier;
     staged.cursor = *frontier;
     ++memory_history_hits;
     if (kvmem_options.verify_transfers) {
-        std::fprintf(stderr, "KVMEM_HISTORY_RESTORE frontier=%u kind=%u same_query=%u prefix_match=1 state_exact=1 restore_ms=%.3f\n",
-            *frontier, static_cast<unsigned>(match->kind), same_query ? 1U : 0U,
-            std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+        std::fprintf(stderr, "KVMEM_HISTORY_RESTORE frontier=%u kind=%u same_query=%u prefix_match=1 state_exact=1 restore_ms=%.3f fork=%u\n",
+            *frontier, static_cast<unsigned>(kind), same_query ? 1U : 0U,
+            std::chrono::duration<double, std::milli>(Clock::now() - started).count(), unsigned(fork));
     }
     return true;
 }
@@ -2208,15 +2403,22 @@ void ProgramImpl::reserve_memory_history(SequenceState& sequence, RequestControl
     for (;;) {
         std::uint64_t cached_bytes = memory_idle_transfer ? memory_idle_transfer->work->destination.size() : 0;
         std::optional<std::size_t> victim;
+        std::unordered_set<const void*> payloads, cold;
+        // Active reservations already include shared physical prefixes.
+        for (const auto& lane : continuation_states) if (lane.window.statistics)
+            for (const auto& record : lane.window.archive)
+                if (record) payloads.insert(record.storage_identity());
         for (std::size_t index = 0; index < memory_histories.size(); ++index) {
             const auto& history = memory_histories[index];
             if (!history) continue;
-            cached_bytes += history->payload_bytes;
+            for (const auto& record : history->archive)
+                if (record && payloads.insert(record.storage_identity()).second) cached_bytes += record.size();
             std::vector<const KvmemPrefixCheckpoint*> seen;
             for (const auto kind : checkpoint_kinds(*history))
                 if (const auto* checkpoint = memory_checkpoint(*history, kind);
                     checkpoint && std::find(seen.begin(), seen.end(), checkpoint) == seen.end()) {
-                    cached_bytes += checkpoint->cold_state.size();
+                    if (checkpoint->cold_state && cold.insert(checkpoint->cold_state.storage_identity()).second)
+                        cached_bytes += checkpoint->cold_state.size();
                     seen.push_back(checkpoint);
                 }
             if (!victim || history->publication_order < memory_histories[*victim]->publication_order) victim = index;
@@ -2309,7 +2511,7 @@ void ProgramImpl::retain_memory_history(SequenceState& sequence, const RequestCo
         }
     }
     memory_histories[*destination].emplace(std::move(window));
-    if (memory_io && memory_payload_storage.disk_bytes()) memory_idle_requested = true;
+    if (memory_io && memory_payload_storage.disk_capacity_bytes()) memory_idle_requested = true;
 
 }
 
@@ -2334,38 +2536,61 @@ bool ProgramImpl::progress_memory_storage() {
     if (memory_idle_transfer) {
         auto& pending = *memory_idle_transfer;
         if (!pending.ticket.ready()) return false;
+        bool published = false, retry = false, failed = false;
         try {
             pending.ticket.wait();
+            retry = true;
             auto& history = memory_histories.at(pending.history);
-            if (history && history->stamp.session.id == pending.generation && !being_restored(pending.generation)) {
+            if (history && history->stamp.session.id == pending.generation && !being_restored(pending.generation) &&
+                memory_checkpoint(*history, pending.kind)) {
                 auto& checkpoint = memory_checkpoint_slot(*history, pending.kind);
                 if (checkpoint && checkpoint->state == pending.source && !checkpoint->cold_state.size()) {
                     checkpoint->cold_tag = pending.work->tag;
                     checkpoint->cold_payload_bytes = pending.source->size();
                     checkpoint->cold_state = std::move(pending.work->destination);
                     checkpoint->state.reset();
+                    published = true;
+                    retry = false;
+                    if (kvmem_options.verify_transfers) {
+                        std::fprintf(stderr, "KVMEM_IDLE state spill published bytes=%zu frontier=%zu\n",
+                                     pending.source->size(), checkpoint->prefix.size());
+                        std::fflush(stderr);
+                    }
                 }
             }
         } catch (const std::exception& error) {
             std::fprintf(stderr, "KVMEM_IDLE state spill retained RAM: %s\n", error.what());
+            failed = true;
             memory_idle_requested = false; // retry on a subsequent retention boundary
         }
+        // A transaction can legitimately pin the selected source after the write
+        // finishes. Keep the request armed so publication is retried at the next
+        // safe boundary instead of silently leaving the checkpoint hot.
+        if (retry && !failed) memory_idle_requested = true;
         memory_idle_transfer.reset(); // pinned owner is released on this engine thread
         changed = true;
     }
-    if (!memory_idle_requested || has_context_transaction()) return changed;
+    if (!memory_idle_requested) return changed;
+    if (has_context_transaction()) return changed;
     memory_idle_requested = false;
     const auto disk = memory_payload_storage.spill_file();
     std::uint64_t used = 0;
     for (const auto& active : requests) used += active.memory_payload_reservation;
+    std::unordered_set<const void*> payloads, cold;
+    for (const auto& lane : continuation_states) if (lane.window.statistics)
+        for (const auto& record : lane.window.archive)
+            if (record) payloads.insert(record.storage_identity());
     for (const auto& history : memory_histories) {
         if (!history) continue;
-        used += history->payload_bytes;
+        for (const auto& record : history->archive)
+            if (record && payloads.insert(record.storage_identity()).second) used += record.size();
         std::vector<const KvmemPrefixCheckpoint*> seen;
         for (const auto kind : checkpoint_kinds(*history))
             if (const auto* checkpoint = memory_checkpoint(*history, kind);
                 checkpoint && std::find(seen.begin(), seen.end(), checkpoint) == seen.end()) {
-                used += checkpoint->cold_state.size(); seen.push_back(checkpoint);
+                if (checkpoint->cold_state && cold.insert(checkpoint->cold_state.storage_identity()).second)
+                    used += checkpoint->cold_state.size();
+                seen.push_back(checkpoint);
             }
     }
     // One background image at a time. Its original pinned owner is retained,
@@ -2395,6 +2620,11 @@ bool ProgramImpl::progress_memory_storage() {
                     if(work->tag) kvmem::write_checkpoint_image(work->destination,work->tag,{{work->data,work->bytes}});
                     else work->destination.write(0, work->data, work->bytes);
                 });
+                if (kvmem_options.verify_transfers) {
+                    std::fprintf(stderr, "KVMEM_IDLE state spill submitted bytes=%zu frontier=%zu\n",
+                                 bytes, checkpoint->prefix.size());
+                    std::fflush(stderr);
+                }
                 memory_idle_transfer = std::move(pending);
                 memory_idle_requested = true;
                 return true;

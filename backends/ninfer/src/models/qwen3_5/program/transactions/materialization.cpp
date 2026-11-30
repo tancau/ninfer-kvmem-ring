@@ -465,6 +465,7 @@ void ProgramImpl::release_materialization_staging(
         transaction.reserved_states[index] = {};
     }
     transaction.reserved_state_count = 0;
+    transaction.memory_history.reset();
 
     if (transaction.root_continuation_index) {
         const std::uint32_t index = *transaction.root_continuation_index;
@@ -2284,6 +2285,10 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
     // catalog capabilities and adopts them only after validating this terminal result.
     if (!prepare_memory_materialization(transaction)) {
         out.status = runtime::ContextTransactionStatus::InProgress;
+        return out;
+    }
+    if (cancellation.requested()) {
+        abort_transaction();
         return out;
     }
     try {

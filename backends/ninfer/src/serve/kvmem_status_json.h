@@ -4,7 +4,8 @@
 
 namespace ninfer::serve {
 inline nlohmann::json kvmem_status_json(const KvmemMemorySummary& m) {
-    return {{"enabled", m.enabled}, {"selected_tokens", m.selected_tokens},
+    return {{"enabled", m.enabled}, {"maintenance_pending", m.maintenance_pending},
+        {"selected_tokens", m.selected_tokens},
         {"reserve_tokens", m.reserve_tokens}, {"host_payload_budget_bytes", m.host_payload_budget_bytes},
         {"host_payload_bytes", m.host_payload_bytes}, {"statistics_bytes", m.statistics_bytes},
         {"disk_payload_budget_bytes", m.disk_payload_budget_bytes}, {"disk_payload_bytes", m.disk_payload_bytes},
