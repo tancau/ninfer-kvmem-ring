@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-11-29T16:44:25.627045+00:00",
-  "git_commit": "6be6b42a855891d961c39cd9e2c44560fef2132b",
+  "generated_at": "2026-11-30T07:03:34.480768+00:00",
+  "git_commit": "94241b5ab503147f653620e76176113fdefaf0a6",
   "config_sha256": "5c63669cee594fb64b5393e77767f43c10910da9f59b60a946bce6ccdfb50459",
   "files": [
     {
@@ -10,8 +10,8 @@
     },
     {
       "path": "I:\\Bonsai-Project\\Bonsai-App\\engines\\dspine-sm86-prefix\\ninfer-serve.exe",
-      "bytes": 717709312,
-      "sha256": "fb68ee622f4e34c47ca76d150fdc6a03493c25d4e9993899139e64823917e501"
+      "bytes": 717722112,
+      "sha256": "d11197419e7e1db3e21ef7d8d842a9de0d9e7bd45da6dc178ffb9032603be7b3"
     },
     {
       "path": "I:\\Bonsai-Project\\Bonsai-App\\models\\dspine-composite\\bonsai2.5-27b-dspine-pq2.ninfer",
