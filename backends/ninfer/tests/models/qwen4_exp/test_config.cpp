@@ -82,6 +82,25 @@ int run() {
     expect_refusal([](Json& c) { c["rope_parameters"]["mrope_section"] = Json::array({11, 11, 11}); },
                    "MRoPE sections past the rotary width");
 
+    // The Qwen4-35B-A3B geometry: the converter normalizes its component config to the same
+    // Qwen4Exp architecture strings, so the numbers alone select the profile.
+    Json moe                              = fixture();
+    moe["hidden_size"]                     = 2048;
+    moe["num_attention_heads"]              = 16;
+    moe["linear_num_value_heads"]           = 32;
+    moe["num_experts"]                     = 256;
+    moe["num_experts_per_tok"]              = 8;
+    moe["moe_intermediate_size"]            = 512;
+    moe["shared_expert_intermediate_size"]  = 512;
+    moe["hc_lowrank"]                      = 256;
+    moe["ple_embed_dim"]                   = 2048;
+    const TextConfig qwen4moe              = parse_text_config(moe);
+    require(qwen4moe.geometry == Geometry::Qwen4Moe35b, "Qwen4 MoE profile");
+    require(qwen4moe.ngram_heads() == 16, "16 n-gram heads");
+    require(qwen4moe.indexer_block_budget() == 512, "512 selected blocks");
+    // A half-switched config matches neither profile.
+    expect_refusal([](Json& c) { c["hidden_size"] = 2048; }, "hidden 2048 with top-10");
+
     // The MTP block: the full model's 512 experts beside an expert-pruned text model, the text
     // model's theta, and nothing else.
     const Json mtp         = {{"architectures", Json::array({"Qwen4ExpMTP"})},
@@ -103,6 +122,21 @@ int run() {
     refuses_mtp([](Json& c) { c["architectures"] = Json::array({"Qwen3_5MTP"}); },
                 "another MTP architecture");
     refuses_mtp([](Json& c) { c["hidden"] = 1; }, "an unknown MTP field");
+
+    // Qwen4-35B-A3B's MTP block selects 8 of 256 experts.
+    Json mtp8 = mtp;
+    mtp8["num_experts"] = 8;
+    require(parse_mtp_config(mtp8, qwen4moe).num_experts == 8, "top-8 MTP block");
+    Json mtp256 = mtp;
+    mtp256["num_experts"] = 256;
+    require(parse_mtp_config(mtp256, qwen4moe).num_experts == 256, "Qwen4 MoE MTP block");
+    bool mtp_refused = false;
+    try {
+        Json too_few = mtp;
+        too_few["num_experts"] = 7;
+        (void)parse_mtp_config(too_few, qwen4moe);
+    } catch (const ninfer::artifact::ArtifactError&) { mtp_refused = true; }
+    require(mtp_refused, "MTP block below the top-8 selection");
     return 0;
 }
 

@@ -36,6 +36,38 @@ void require_value(std::uint32_t actual, std::uint32_t implemented, const char* 
     }
 }
 
+// Per-geometry shapes. Fields both models share stay as literal require_value calls.
+struct GeometryProfile {
+    std::uint32_t hidden_size;
+    std::uint32_t num_attention_heads;
+    std::uint32_t linear_num_value_heads;
+    std::uint32_t num_experts_per_tok;
+    std::uint32_t moe_intermediate_size;
+    std::uint32_t shared_expert_intermediate_size;
+    std::uint32_t hc_lowrank;
+    std::uint32_t ple_embed_dim;
+    std::uint32_t ngram_head_width;
+};
+
+constexpr GeometryProfile kQwen38FlashNext{2560, 24, 48, 10, 640, 640, 320, 2560, 160};
+constexpr GeometryProfile kQwen4Moe35b{2048, 16, 32, 8, 512, 512, 256, 2048, 128};
+
+Geometry select_geometry(const TextConfig& config) {
+    const auto matches = [&config](const GeometryProfile& profile) {
+        return config.hidden_size == profile.hidden_size &&
+               config.num_experts_per_tok == profile.num_experts_per_tok;
+    };
+    if (matches(kQwen38FlashNext)) { return Geometry::Qwen38FlashNext; }
+    if (matches(kQwen4Moe35b)) { return Geometry::Qwen4Moe35b; }
+    throw ArtifactError("unsupported Qwen4 text geometry: hidden_size=" +
+                        std::to_string(config.hidden_size) + " experts/token=" +
+                        std::to_string(config.num_experts_per_tok));
+}
+
+const GeometryProfile& geometry_profile(Geometry geometry) {
+    return geometry == Geometry::Qwen4Moe35b ? kQwen4Moe35b : kQwen38FlashNext;
+}
+
 } // namespace
 
 TextConfig parse_text_config(const Json& value) {
@@ -147,9 +179,11 @@ TextConfig parse_text_config(const Json& value) {
         out.ple_layers.push_back(static_cast<std::uint32_t>(index));
     }
 
-    // The implemented geometry (Ops registered for these shapes only).
-    require_value(out.hidden_size, 2560, "hidden_size");
-    require_value(out.num_attention_heads, 24, "num_attention_heads");
+    // The implemented geometries (Ops registered for these shapes only).
+    out.geometry                       = select_geometry(out);
+    const GeometryProfile& geometry    = geometry_profile(out.geometry);
+    require_value(out.hidden_size, geometry.hidden_size, "hidden_size");
+    require_value(out.num_attention_heads, geometry.num_attention_heads, "num_attention_heads");
     require_value(out.num_key_value_heads, 2, "num_key_value_heads");
     require_value(out.head_dim, 256, "head_dim");
     require_value(out.indexer_n_heads, 4, "indexer_n_heads");
@@ -158,24 +192,30 @@ TextConfig parse_text_config(const Json& value) {
     require_value(out.indexer_budget, 2048, "indexer_budget");
     require_value(out.linear_num_key_heads, 16, "linear_num_key_heads");
     require_value(out.linear_key_head_dim, 128, "linear_key_head_dim");
-    require_value(out.linear_num_value_heads, 48, "linear_num_value_heads");
+    require_value(out.linear_num_value_heads, geometry.linear_num_value_heads,
+                  "linear_num_value_heads");
     require_value(out.linear_value_head_dim, 128, "linear_value_head_dim");
     require_value(out.linear_conv_kernel_dim, 4, "linear_conv_kernel_dim");
-    // 512 experts, or fewer in an expert-pruned release (the router keeps one row per expert).
+    // Up to 512 experts, or fewer in an expert-pruned release (one router row per expert).
     if (out.num_experts < out.num_experts_per_tok || out.num_experts > 512) {
         throw ArtifactError("num_experts is " + std::to_string(out.num_experts) +
-                            "; this engine implements 10 to 512");
+                            "; it must be at least the " +
+                            std::to_string(out.num_experts_per_tok) +
+                            " a token selects, and at most 512");
     }
-    require_value(out.num_experts_per_tok, 10, "num_experts_per_tok");
-    require_value(out.moe_intermediate_size, 640, "moe_intermediate_size");
-    require_value(out.shared_expert_intermediate_size, 640, "shared_expert_intermediate_size");
+    require_value(out.num_experts_per_tok, geometry.num_experts_per_tok, "num_experts_per_tok");
+    require_value(out.moe_intermediate_size, geometry.moe_intermediate_size,
+                  "moe_intermediate_size");
+    require_value(out.shared_expert_intermediate_size, geometry.shared_expert_intermediate_size,
+                  "shared_expert_intermediate_size");
     require_value(out.hc_count, 4, "hc_count");
-    require_value(out.hc_lowrank, 320, "hc_lowrank");
-    require_value(out.ple_embed_dim, 2560, "ple_embed_dim");
+    require_value(out.hc_lowrank, geometry.hc_lowrank, "hc_lowrank");
+    require_value(out.ple_embed_dim, geometry.ple_embed_dim, "ple_embed_dim");
     require_value(out.ple_conv_kernel_size, 4, "ple_conv_kernel_size");
     require_value(out.ngram.ngram_size, 3, "ngram_size");
     require_value(out.ngram.heads_per_ngram, 8, "heads_per_ngram");
-    require_value(out.ple_embed_dim / out.ngram_heads(), 160, "n-gram head width");
+    require_value(out.ple_embed_dim / out.ngram_heads(), geometry.ngram_head_width,
+                  "n-gram head width");
     return out;
 }
 
@@ -196,7 +236,9 @@ MtpConfig parse_mtp_config(const Json& value, const TextConfig& text) {
     }
     if (out.num_experts < text.num_experts_per_tok || out.num_experts > 512) {
         throw ArtifactError("the MTP block keeps " + std::to_string(out.num_experts) +
-                            " experts; this engine implements 10 to 512");
+                            " experts; it must be at least the " +
+                            std::to_string(text.num_experts_per_tok) +
+                            " a token selects, and at most 512");
     }
     return out;
 }

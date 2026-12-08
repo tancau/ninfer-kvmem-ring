@@ -15,7 +15,11 @@ namespace ninfer::models::qwen4_exp {
 
 enum class MixerKind : std::uint8_t { GatedDeltaNet, SparseAttention };
 
+// The Qwen4 text geometries the engine's Ops implement.
+enum class Geometry : std::uint8_t { Qwen38FlashNext, Qwen4Moe35b };
+
 struct TextConfig {
+    Geometry geometry                    = Geometry::Qwen38FlashNext;
     std::uint32_t hidden_size             = 0;
     std::uint32_t vocab_size              = 0;
     std::uint32_t num_hidden_layers       = 0;

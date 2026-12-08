@@ -12,7 +12,11 @@ from __future__ import annotations
 
 from .config_fields import _f32, _fixed, _positive, _rope_source
 
-_ARCHITECTURES = ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+_ARCHITECTURES = (
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+)
 
 # The reference's class default for the n-gram multipliers (absent from config.json).
 _NGRAM_SEED = 1234
@@ -33,7 +37,9 @@ def text_config(source: dict) -> dict:
     ):
         raise ValueError(f"unsupported Qwen4Exp architecture {architectures!r}")
     raw = source.get("text_config", source)
-    _fixed(raw, "model_type", "qwen4_exp_text", "text")
+    model_type = raw.get("model_type")
+    if model_type not in ("qwen4_exp_text", "qwen4_moe_text"):
+        raise ValueError(f"unsupported Qwen4 text model_type {model_type!r}")
     _fixed(raw, "hidden_act", "silu", "text")
     _fixed(raw, "attention_bias", False, "text")
     _fixed(raw, "mamba_ssm_dtype", "float32", "text")

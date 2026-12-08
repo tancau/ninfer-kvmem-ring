@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from tools.convert.qwen4_exp import mtp_config, text_config
+from tools.convert.qwen4_exp import mtp_config, ngram_config, text_config
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "qwen4_exp"
 
@@ -46,6 +46,34 @@ def test_text_config_refuses(edit, message):
     edit(source["text_config"])
     with pytest.raises(ValueError, match=message):
         text_config(source)
+
+
+def test_qwen4_moe_geometry_is_normalized():
+    source = deepcopy(_checkpoint())
+    source["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+    text = source["text_config"]
+    text.update({
+        "model_type": "qwen4_moe_text",
+        "hidden_size": 2048,
+        "num_attention_heads": 16,
+        "linear_num_value_heads": 32,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "hc_lowrank": 256,
+        "ple_embed_dim": 2048,
+        "ngram_vocab_size_base": 10000000,
+        "make_ngram_vocab_size_divisible_by": 512,
+    })
+    config = text_config(source)
+    # One family in the artifact; the geometry is read from the numbers.
+    assert config["architectures"] == ["Qwen4ExpForCausalLM"]
+    assert config["model_type"] == "qwen4_exp_text"
+    assert config["ple_layers"] == [1]
+    assert config["num_experts_per_tok"] == 8
+    assert mtp_config(source)["num_experts"] == 256
+    assert ngram_config(source)["row_width"] == 128
 
 
 def test_mtp_config():
