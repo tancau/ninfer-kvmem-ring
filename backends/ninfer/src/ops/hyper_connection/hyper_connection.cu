@@ -86,20 +86,21 @@ __device__ __forceinline__ void load_f32x8(const float* p, float (&out)[8]) {
 // One block per (stream, token), four values per thread: xn = x * rsqrt(mean x^2 + eps) * (1 + g),
 // and its BF16 rounding when asked for. The fused form first writes the block output to the
 // FP32 stack; the register values have that same rounding and feed the norm without reloading.
-template <bool Write, typename Output = float>
-__global__ void __launch_bounds__(kNormThreads)
+template <std::int32_t Hidden, bool Write, typename Output = float>
+__global__ void __launch_bounds__(Hidden / 4)
     hc_norm_kernel(float* __restrict__ stack, const Output* __restrict__ y,
                    const float* __restrict__ previous_inject,
                    const __nv_bfloat16* __restrict__ norm,
                    float eps, float* __restrict__ normalized,
                    __nv_bfloat16* __restrict__ normalized_bf16) {
+    constexpr int kNormThreads = Hidden / 4;
     const int c             = blockIdx.x;
     const int t             = blockIdx.y;
-    const std::int64_t base = (static_cast<std::int64_t>(t) * kStreams + c) * kHidden;
+    const std::int64_t base = (static_cast<std::int64_t>(t) * kStreams + c) * Hidden;
     __shared__ float partial[kNormThreads / 32];
     float4 x = reinterpret_cast<const float4*>(stack + base)[threadIdx.x];
     if constexpr (Write) {
-        const std::int64_t y_base = static_cast<std::int64_t>(t) * kHidden + 4 * threadIdx.x;
+        const std::int64_t y_base = static_cast<std::int64_t>(t) * Hidden + 4 * threadIdx.x;
         const float weight = previous_inject[t * kStreams + c];
         x.x = fmaf(to_float(y[y_base]), weight, x.x);
         x.y = fmaf(to_float(y[y_base + 1]), weight, x.y);
@@ -113,8 +114,8 @@ __global__ void __launch_bounds__(kNormThreads)
     sum = 0.0f;
 #pragma unroll
     for (int w = 0; w < kNormThreads / 32; ++w) { sum += partial[w]; }
-    const float scale = rsqrtf(sum / kHidden + eps);
-    const auto* g   = reinterpret_cast<const __nv_bfloat162*>(norm + c * kHidden) + 2 * threadIdx.x;
+    const float scale = rsqrtf(sum / Hidden + eps);
+    const auto* g   = reinterpret_cast<const __nv_bfloat162*>(norm + c * Hidden) + 2 * threadIdx.x;
     const float2 g0 = __bfloat1622float2(g[0]), g1 = __bfloat1622float2(g[1]);
     const float4 xn = make_float4(x.x * scale * (1.0f + g0.x), x.y * scale * (1.0f + g0.y),
                                   x.z * scale * (1.0f + g1.x), x.w * scale * (1.0f + g1.y));
@@ -640,16 +641,18 @@ __global__ void __launch_bounds__(256)
 
 // The wide path's mix over the up product's gate logits FP32 [tokens][streams * hidden]:
 // mixed[d] = (1/n) sum_c sigmoid(gate_c) xn[c, d].
+template <std::int32_t Hidden>
 __global__ void __launch_bounds__(256)
     hc_mix_kernel(const float* __restrict__ normalized, const float* __restrict__ gates,
                   __nv_bfloat16* __restrict__ mixed, std::int64_t count) {
+    constexpr std::int32_t kWidth = kStreams * Hidden;
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
-    const std::int64_t t = i / kHidden, d = i % kHidden;
+    const std::int64_t t = i / Hidden, d = i % Hidden;
     float sum = 0.0f;
 #pragma unroll
     for (int c = 0; c < kStreams; ++c) {
-        const std::int64_t at = t * kWidth + c * kHidden + d;
+        const std::int64_t at = t * kWidth + c * Hidden + d;
         sum += sigmoid_f(gates[at]) * normalized[at];
     }
     mixed[i] = __float2bfloat16_rn(sum / kStreams);
@@ -688,28 +691,30 @@ void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
                "GEMM");
 }
 
-template <typename Output>
+template <std::int32_t Hidden, typename Output>
 __global__ void __launch_bounds__(256)
     hc_write_kernel(float* __restrict__ stack, const Output* __restrict__ y,
                     const float* __restrict__ inject_weights, std::int64_t elements) {
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= elements) { return; }
-    const std::int64_t d      = i % kHidden;
-    const std::int64_t column = i / kHidden; // t * streams + c
+    const std::int64_t d      = i % Hidden;
+    const std::int64_t column = i / Hidden; // t * streams + c
     const std::int64_t t      = column / kStreams;
-    stack[i] = fmaf(to_float(y[t * kHidden + d]), inject_weights[column], stack[i]);
+    stack[i] = fmaf(to_float(y[t * Hidden + d]), inject_weights[column], stack[i]);
 }
 
 // `streams`, when given, holds each stream's own term in the stack's layout.
+template <std::int32_t Hidden>
 __global__ void __launch_bounds__(256)
     hc_expand_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ streams,
                      float* __restrict__ stack, std::int64_t elements) {
+    constexpr std::int32_t kWidth = kStreams * Hidden;
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= elements) return;
     // stack element i is stream (i / hidden) % streams of token i / width.
     const std::int64_t token = i / kWidth;
-    const std::int64_t d     = i % kHidden;
-    const float shared       = __bfloat162float(x[token * kHidden + d]);
+    const std::int64_t d     = i % Hidden;
+    const float shared       = __bfloat162float(x[token * Hidden + d]);
     stack[i]                 = streams == nullptr ? shared : __bfloat162float(streams[i]) + shared;
 }
 
@@ -768,14 +773,14 @@ void normalize(const Tensor& stack, const Tensor* y, const Tensor* previous_inje
     const auto* norm_p = static_cast<const __nv_bfloat16*>(norm.data);
     const dim3 grid(kStreams, stack.ne[2]);
     if (y == nullptr) {
-        hc_norm_kernel<false, float><<<grid, kNormThreads, 0, stream>>>(
+        hc_norm_kernel<2560, false, float><<<grid, kNormThreads, 0, stream>>>(
             xs, nullptr, nullptr, norm_p, eps, normalized, normalized_bf16);
     } else if (y->dtype == DType::FP32) {
-        hc_norm_kernel<true><<<grid, kNormThreads, 0, stream>>>(
+        hc_norm_kernel<2560, true><<<grid, kNormThreads, 0, stream>>>(
             xs, static_cast<const float*>(y->data), static_cast<const float*>(previous_inject->data),
             norm_p, eps, normalized, normalized_bf16);
     } else {
-        hc_norm_kernel<true><<<grid, kNormThreads, 0, stream>>>(
+        hc_norm_kernel<2560, true><<<grid, kNormThreads, 0, stream>>>(
             xs, static_cast<const __nv_bfloat16*>(y->data),
             static_cast<const float*>(previous_inject->data), norm_p, eps, normalized,
             normalized_bf16);
@@ -783,10 +788,18 @@ void normalize(const Tensor& stack, const Tensor* y, const Tensor* previous_inje
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Defined with the generic geometry below; declared here because the workspace query above
+// precedes it.
+template <std::int32_t Hidden, std::int32_t Lowrank>
+std::size_t workspace_generic(std::int32_t tokens);
+
 } // namespace
 
 std::size_t hyper_connection_read_workspace_bytes(std::int32_t streams, std::int32_t hidden,
                                                   std::int32_t lowrank, std::int32_t tokens) {
+    if (streams == kStreams && hidden == 2048 && lowrank == 256) {
+        return workspace_generic<2048, 256>(tokens);
+    }
     require_geometry(streams, hidden, lowrank);
     require(tokens > 0, "tokens must be positive");
     WorkspaceLayoutBuilder layout;
@@ -883,9 +896,9 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         CUDA_CHECK(cudaGetLastError());
         gemm_bf16(stream, kWidth, tokens, kLowrank, up_w, low16, products_p);
         const std::int64_t mixed_count = std::int64_t(kHidden) * tokens;
-        hc_mix_kernel<<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
-                        stream>>>(normalized_p, products_p, static_cast<__nv_bfloat16*>(mixed.data),
-                                  mixed_count);
+        hc_mix_kernel<2560><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
+                              stream>>>(normalized_p, products_p,
+                                        static_cast<__nv_bfloat16*>(mixed.data), mixed_count);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -912,11 +925,179 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
     }
 }
 
+// --- generic geometry (Qwen4-35B-A3B) -------------------------------------------------------
+// Correctness first: the 2560/320 fast path above stays untouched, and these shapes run the same
+// mathematics through the BF16 tensor-core products. The kernels are templated over the geometry.
+
+template <std::int32_t Hidden>
+void normalize_generic(const Tensor& stack, const Tensor& norm, float eps, float* normalized,
+                       __nv_bfloat16* normalized_bf16, cudaStream_t stream) {
+    const dim3 grid(kStreams, stack.ne[2]);
+    hc_norm_kernel<Hidden, false, float><<<grid, Hidden / 4, 0, stream>>>(
+        static_cast<float*>(stack.data), nullptr, nullptr,
+        static_cast<const __nv_bfloat16*>(norm.data), eps, normalized, normalized_bf16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <std::int32_t Hidden>
+void write_stack_generic(const Tensor& stack, const Tensor& y, const Tensor& inject_weights,
+                         cudaStream_t stream) {
+    constexpr std::int32_t kWidth = kStreams * Hidden;
+    const std::int32_t tokens    = stack.ne[2];
+    require(stack.dtype == DType::FP32 && stack.is_contiguous() && stack.data != nullptr &&
+                stack.ne[0] == Hidden && stack.ne[1] == kStreams && stack.ne[3] == 1,
+            "stack must be contiguous FP32 [hidden, 4, tokens]");
+    require(tokens > 0, "tokens must be positive");
+    require((y.dtype == DType::BF16 || y.dtype == DType::FP32) && y.is_contiguous() &&
+                y.data != nullptr && y.ne[0] == Hidden && y.ne[1] == tokens && y.ne[2] == 1 &&
+                y.ne[3] == 1,
+            "y must be contiguous BF16 or FP32 [hidden, tokens]");
+    require(inject_weights.dtype == DType::FP32 && inject_weights.is_contiguous() &&
+                inject_weights.data != nullptr && inject_weights.ne[0] == kStreams &&
+                inject_weights.ne[1] == tokens && inject_weights.ne[2] == 1 &&
+                inject_weights.ne[3] == 1,
+            "inject weights must be contiguous FP32 [4, tokens]");
+    const std::int64_t elements = std::int64_t(kWidth) * tokens;
+    const auto blocks = static_cast<unsigned>(div_up(elements, std::int64_t{256}));
+    if (y.dtype == DType::FP32) {
+        hc_write_kernel<Hidden><<<blocks, 256, 0, stream>>>(
+            static_cast<float*>(stack.data), static_cast<const float*>(y.data),
+            static_cast<const float*>(inject_weights.data), elements);
+    } else {
+        hc_write_kernel<Hidden><<<blocks, 256, 0, stream>>>(
+            static_cast<float*>(stack.data), static_cast<const __nv_bfloat16*>(y.data),
+            static_cast<const float*>(inject_weights.data), elements);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <std::int32_t Hidden>
+void expand_generic(const Tensor& x, const Tensor* streams, Tensor& stack, cudaStream_t stream) {
+    constexpr std::int32_t kWidth = kStreams * Hidden;
+    require(stack.dtype == DType::FP32 && stack.is_contiguous() && stack.data != nullptr &&
+                stack.ne[0] == Hidden && stack.ne[1] == kStreams && stack.ne[3] == 1,
+            "stack must be contiguous FP32 [hidden, 4, tokens]");
+    const std::int32_t tokens = stack.ne[2];
+    require(tokens > 0, "tokens must be positive");
+    require(x.dtype == DType::BF16 && x.is_contiguous() && x.data != nullptr &&
+                x.ne[0] == Hidden && x.ne[1] == tokens,
+            "x must be contiguous BF16 [hidden, tokens]");
+    if (streams != nullptr) {
+        require(streams->dtype == DType::BF16 && streams->is_contiguous() &&
+                    streams->data != nullptr && streams->ne[0] == Hidden &&
+                    streams->ne[1] == kStreams && streams->ne[2] == tokens && streams->ne[3] == 1,
+                "streams must be contiguous BF16 [hidden, 4, tokens]");
+    }
+    const std::int64_t elements = std::int64_t(kWidth) * tokens;
+    hc_expand_kernel<Hidden>
+        <<<static_cast<unsigned>(div_up(elements, std::int64_t{256})), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            streams != nullptr ? static_cast<const __nv_bfloat16*>(streams->data) : nullptr,
+            static_cast<float*>(stack.data), elements);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <std::int32_t Hidden, std::int32_t Lowrank>
+void read_generic(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
+                  const HyperConnectionWeights& weights, float eps, WorkspaceArena& workspace,
+                  Tensor& mixed, Tensor* inject_weights, cudaStream_t stream) {
+    constexpr std::int32_t kWidth = kStreams * Hidden;
+    require(stack.dtype == DType::FP32 && stack.is_contiguous() && stack.data != nullptr &&
+                aligned16(stack.data) && stack.ne[0] == Hidden && stack.ne[1] == kStreams &&
+                stack.ne[3] == 1,
+            "stack must be contiguous 16-byte aligned FP32 [hidden, 4, tokens]");
+    const std::int32_t tokens = stack.ne[2];
+    require(tokens > 0, "tokens must be positive");
+    require(eps > 0.0f, "eps must be positive");
+    require_bf16(weights.norm, kWidth, 1, "norm must be BF16 [streams * hidden]");
+    require_matrix(weights.down, "down must be a 16-byte aligned matrix");
+    require_matrix(weights.up, "up must be a 16-byte aligned matrix");
+    const bool has_inject = weights.inject.data != nullptr;
+    require(has_inject == (inject_weights != nullptr),
+            "inject weights and their output come together");
+    require(!has_inject || q8(weights.inject) == q8(weights.down),
+            "inject and down share a format");
+    if (has_inject) {
+        require_matrix(weights.inject, "inject must be a 16-byte aligned matrix");
+        require(inject_weights->dtype == DType::FP32 && inject_weights->is_contiguous() &&
+                    inject_weights->data != nullptr && inject_weights->ne[0] == kStreams &&
+                    inject_weights->ne[1] == tokens,
+                "inject output must be contiguous FP32 [4, tokens]");
+    }
+    require(mixed.dtype == DType::BF16 && mixed.is_contiguous() && mixed.data != nullptr &&
+                mixed.ne[0] == Hidden && mixed.ne[1] == tokens,
+            "mixed must be contiguous BF16 [hidden, tokens]");
+    if (y != nullptr) {
+        require(previous_inject != nullptr, "previous inject weights come with y");
+        write_stack_generic<Hidden>(stack, *y, *previous_inject, stream);
+    }
+
+    auto scope             = workspace.scope();
+    Tensor normalized      = workspace.alloc(DType::FP32, {kWidth, tokens});
+    Tensor normalized_bf16 = workspace.alloc(DType::BF16, {kWidth, tokens});
+    Tensor low_bf16        = workspace.alloc(DType::BF16, {Lowrank, tokens});
+    Tensor products        = workspace.alloc(DType::FP32, {kWidth, tokens});
+    Tensor scratch         = workspace.alloc(DType::FP32, {kStreams, tokens});
+    float* inject_out = inject_weights != nullptr ? static_cast<float*>(inject_weights->data)
+                                                  : static_cast<float*>(scratch.data);
+    const auto operand = [&](const HyperConnectionMatrix& matrix, std::int32_t n0,
+                             std::int32_t n1) -> const __nv_bfloat16* {
+        if (!q8(matrix)) { return static_cast<const __nv_bfloat16*>(matrix.data); }
+        auto* out = static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {n0, n1}).data);
+        dequantize(matrix, std::int64_t(n0) * n1, out, stream);
+        return out;
+    };
+    const __nv_bfloat16* down_w = operand(weights.down, Lowrank, kWidth);
+    const __nv_bfloat16* up_w   = operand(weights.up, kWidth, Lowrank);
+    normalize_generic<Hidden>(stack, *weights.norm, eps, static_cast<float*>(normalized.data),
+                              static_cast<__nv_bfloat16*>(normalized_bf16.data), stream);
+    auto* products_p = static_cast<float*>(products.data);
+    gemm_bf16(stream, Lowrank, tokens, kWidth, down_w,
+              static_cast<const __nv_bfloat16*>(normalized_bf16.data), products_p);
+    const std::int64_t low_count = std::int64_t(Lowrank) * tokens;
+    hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0, stream>>>(
+        products_p, static_cast<__nv_bfloat16*>(low_bf16.data), low_count);
+    CUDA_CHECK(cudaGetLastError());
+    gemm_bf16(stream, kWidth, tokens, Lowrank, up_w,
+              static_cast<const __nv_bfloat16*>(low_bf16.data), products_p);
+    const std::int64_t mixed_count = std::int64_t(Hidden) * tokens;
+    hc_mix_kernel<Hidden><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
+                            stream>>>(static_cast<const float*>(normalized.data), products_p,
+                                      static_cast<__nv_bfloat16*>(mixed.data), mixed_count);
+    CUDA_CHECK(cudaGetLastError());
+    if (has_inject) {
+        const __nv_bfloat16* inject_w = operand(weights.inject, kStreams, kWidth);
+        gemm_bf16(stream, kStreams, tokens, kWidth, inject_w,
+                  static_cast<const __nv_bfloat16*>(normalized_bf16.data), inject_out);
+    }
+}
+
+template <std::int32_t Hidden, std::int32_t Lowrank>
+std::size_t workspace_generic(std::int32_t tokens) {
+    constexpr std::int32_t kWidth = kStreams * Hidden;
+    require(tokens > 0, "tokens must be positive");
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::FP32, {kWidth, tokens});
+    (void)layout.alloc(DType::BF16, {kWidth, tokens});
+    (void)layout.alloc(DType::BF16, {Lowrank, tokens});
+    (void)layout.alloc(DType::FP32, {kWidth, tokens});
+    (void)layout.alloc(DType::FP32, {kStreams, tokens});
+    // Q8_0 operands: down [Lowrank, Width], up [Width, Lowrank], inject [streams, Width].
+    (void)layout.alloc(DType::BF16, {kWidth, Lowrank});
+    (void)layout.alloc(DType::BF16, {Lowrank, kWidth});
+    (void)layout.alloc(DType::BF16, {kStreams, kWidth});
+    return layout.peak_bytes(1);
+}
+
 } // namespace
 
 void hyper_connection_read(const Tensor& stack, const HyperConnectionWeights& weights, float eps,
                            WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
                            cudaStream_t stream) {
+    if (stack.ne[0] == 2048) {
+        return read_generic<2048, 256>(stack, nullptr, nullptr, weights, eps, workspace, mixed,
+                                      inject_weights, stream);
+    }
     read(stack, nullptr, nullptr, weights, eps, workspace, mixed, inject_weights, stream);
 }
 
@@ -924,11 +1105,18 @@ void hyper_connection_write_read(Tensor& stack, const Tensor& y, const Tensor& p
                                  const HyperConnectionWeights& weights, float eps,
                                  WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
                                  cudaStream_t stream) {
+    if (stack.ne[0] == 2048) {
+        return read_generic<2048, 256>(stack, &y, &previous_inject, weights, eps, workspace, mixed,
+                                      inject_weights, stream);
+    }
     read(stack, &y, &previous_inject, weights, eps, workspace, mixed, inject_weights, stream);
 }
 
 void hyper_connection_write(Tensor& stack, const Tensor& y, const Tensor& inject_weights,
                             cudaStream_t stream) {
+    if (stack.ne[0] == 2048) {
+        return write_stack_generic<2048>(stack, y, inject_weights, stream);
+    }
     require(stack.dtype == DType::FP32 && stack.is_contiguous() && stack.data != nullptr &&
                 stack.ne[0] == kHidden && stack.ne[1] == kStreams && stack.ne[3] == 1,
             "stack must be contiguous FP32 [2560, 4, tokens]");
@@ -938,12 +1126,11 @@ void hyper_connection_write(Tensor& stack, const Tensor& y, const Tensor& inject
     const std::int64_t elements = static_cast<std::int64_t>(kWidth) * tokens;
     const auto blocks = static_cast<unsigned>(div_up(elements, std::int64_t{256}));
     if (y.dtype == DType::FP32) {
-        hc_write_kernel<<<blocks, 256, 0, stream>>>(static_cast<float*>(stack.data),
-                                                    static_cast<const float*>(y.data),
-                                                    static_cast<const float*>(inject_weights.data),
-                                                    elements);
+        hc_write_kernel<2560><<<blocks, 256, 0, stream>>>(
+            static_cast<float*>(stack.data), static_cast<const float*>(y.data),
+            static_cast<const float*>(inject_weights.data), elements);
     } else {
-        hc_write_kernel<<<blocks, 256, 0, stream>>>(
+        hc_write_kernel<2560><<<blocks, 256, 0, stream>>>(
             static_cast<float*>(stack.data), static_cast<const __nv_bfloat16*>(y.data),
             static_cast<const float*>(inject_weights.data), elements);
     }
@@ -968,8 +1155,8 @@ void expand(const Tensor& x, const Tensor* streams, Tensor& stack, cudaStream_t 
                 "streams must be contiguous BF16 [2560, 4, tokens]");
     }
     const std::int64_t elements = static_cast<std::int64_t>(kWidth) * tokens;
-    hc_expand_kernel<<<static_cast<unsigned>(div_up(elements, std::int64_t{256})), 256, 0,
-                       stream>>>(
+    hc_expand_kernel<2560><<<static_cast<unsigned>(div_up(elements, std::int64_t{256})), 256, 0,
+                             stream>>>(
         static_cast<const __nv_bfloat16*>(x.data),
         streams != nullptr ? static_cast<const __nv_bfloat16*>(streams->data) : nullptr,
         static_cast<float*>(stack.data), elements);
@@ -979,11 +1166,13 @@ void expand(const Tensor& x, const Tensor* streams, Tensor& stack, cudaStream_t 
 } // namespace
 
 void hyper_connection_expand(const Tensor& x, Tensor& stack, cudaStream_t stream) {
+    if (stack.ne[0] == 2048) { return expand_generic<2048>(x, nullptr, stack, stream); }
     expand(x, nullptr, stack, stream);
 }
 
 void hyper_connection_expand(const Tensor& x, const Tensor& streams, Tensor& stack,
                              cudaStream_t stream) {
+    if (stack.ne[0] == 2048) { return expand_generic<2048>(x, &streams, stack, stream); }
     expand(x, &streams, stack, stream);
 }
 

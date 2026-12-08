@@ -1137,7 +1137,8 @@ struct Executor::Impl {
             if (plan.ple) {
                 bytes = std::max({bytes, projection_workspace(plan.ple->key, t),
                                   projection_workspace(plan.ple->value, t),
-                                  ops::ple_inject_workspace_bytes(t)});
+                                  ops::ple_inject_workspace_bytes(
+                                      t, static_cast<std::int32_t>(config.hidden_size))});
             }
         }
         if (rank == model.head_rank()) {

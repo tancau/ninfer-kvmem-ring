@@ -20,12 +20,20 @@ using namespace ninfer::test;
 namespace {
 
 constexpr int kStreams  = 4;
-constexpr int kHidden   = 2560;
-constexpr int kWidth    = kStreams * kHidden;
 constexpr int kTaps     = 4;
 constexpr int kDilation = 3;
 constexpr int kHistory  = 9;
 constexpr float kEps    = 1e-6f;
+
+// The geometries the operator implements. Every use below is a run-time size, so the same
+// FP64 oracle covers each one.
+int kHidden = 2560;
+int kWidth  = kStreams * kHidden;
+
+void set_geometry(int hidden) {
+    kHidden = hidden;
+    kWidth  = kStreams * hidden;
+}
 
 std::vector<std::uint16_t> encode_bf16(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
@@ -139,7 +147,7 @@ int run_case(const std::string& label, int tokens, const std::vector<int>& split
     Tensor t_conv(d_conv.data(), DType::BF16, {kTaps, kWidth});
     Tensor t_history(d_history.data(), DType::FP32, {kWidth, kHistory});
     const ops::PleInjectWeights weights{&t_nk, &t_nq, &t_nc, &t_conv};
-    WorkspaceArena workspace(ops::ple_inject_workspace_bytes(tokens));
+    WorkspaceArena workspace(ops::ple_inject_workspace_bytes(tokens, kHidden));
 
     const auto run = [&](cudaStream_t stream) {
         int begin = 0;
@@ -243,7 +251,7 @@ int run_record(int tokens, int commit, std::uint32_t seed) {
     Tensor t_history(d_history.data(), DType::FP32, {kWidth, kHistory});
     Tensor t_direct(d_direct.data(), DType::FP32, {kWidth, kHistory});
     const ops::PleInjectWeights weights{&t_nk, &t_nq, &t_nc, &t_conv};
-    WorkspaceArena workspace(ops::ple_inject_workspace_bytes(tokens));
+    WorkspaceArena workspace(ops::ple_inject_workspace_bytes(tokens, kHidden));
 
     Tensor t_stack(d_stack.data(), DType::FP32, {kHidden, kStreams, tokens});
     Tensor t_key(d_key.data(), DType::BF16, {kWidth, tokens});
@@ -291,16 +299,21 @@ int main() {
         return 77;
     }
     int failures = 0;
-    failures += run_case("ple_inject T=1 start", 1, {1}, true, false, 5100u);
-    failures += run_case("ple_inject T=1", 1, {1}, false, false, 5101u);
-    failures += run_case("ple_inject T=12", 12, {12}, false, false, 5102u);
-    failures += run_case("ple_inject T=12 as 5+1+6", 12, {5, 1, 6}, false, false, 5102u);
-    failures += run_case("ple_inject T=40 start", 40, {40}, true, false, 5103u);
-    failures += run_case("ple_inject T=7 as 1x7 graph", 7, {1, 1, 1, 1, 1, 1, 1}, false, true, 5104u);
-    // Verification widths: a prefix shorter than the history window, one past it, and all of it.
-    failures += run_record(4, 2, 5200u);
-    failures += run_record(16, 11, 5201u);
-    failures += run_record(9, 9, 5202u);
+    for (const int hidden : {2560, 2048}) {
+        set_geometry(hidden);
+        const std::string tag = "h" + std::to_string(hidden) + " ";
+        failures += run_case(tag + "ple_inject T=1 start", 1, {1}, true, false, 5100u);
+        failures += run_case(tag + "ple_inject T=1", 1, {1}, false, false, 5101u);
+        failures += run_case(tag + "ple_inject T=12", 12, {12}, false, false, 5102u);
+        failures += run_case(tag + "ple_inject T=12 as 5+1+6", 12, {5, 1, 6}, false, false, 5102u);
+        failures += run_case(tag + "ple_inject T=40 start", 40, {40}, true, false, 5103u);
+        failures += run_case(tag + "ple_inject T=7 as 1x7 graph", 7, {1, 1, 1, 1, 1, 1, 1}, false,
+                             true, 5104u);
+        // Verification widths: a prefix shorter than the history window, one past it, and all of it.
+        failures += run_record(4, 2, 5200u);
+        failures += run_record(16, 11, 5201u);
+        failures += run_record(9, 9, 5202u);
+    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " ple_inject\n";
     return failures == 0 ? 0 : 1;
 }

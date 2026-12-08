@@ -25,10 +25,17 @@ using namespace ninfer::test;
 namespace {
 
 constexpr int kStreams = 4;
-constexpr int kHidden  = 2560;
-constexpr int kLowrank = 320;
-constexpr int kWidth   = kStreams * kHidden;
+int kHidden            = 2560;
+int kLowrank           = 320;
+int kWidth             = kStreams * kHidden;
 constexpr float kEps   = 1e-6f;
+
+// The geometries the operator implements; every use below is a run-time size.
+void set_geometry(int hidden, int lowrank) {
+    kHidden  = hidden;
+    kLowrank = lowrank;
+    kWidth   = kStreams * hidden;
+}
 
 std::vector<std::uint16_t> encode_bf16(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
@@ -109,7 +116,8 @@ Oracle oracle(const std::vector<float>& stack, const std::vector<float>& norm,
 
 int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed,
              bool fused = false, bool fp32_y = false, bool q8 = false) {
-    const std::string label = "hyper_connection T=" + std::to_string(tokens) +
+    const std::string label = "hyper_connection h" + std::to_string(kHidden) +
+                              " T=" + std::to_string(tokens) +
                               (with_inject ? "" : " mixer") + (graph ? " graph" : "") +
                               (fused ? (fp32_y ? " write_read FP32" : " write_read BF16") : "") +
                               (q8 ? " Q8_0" : "");
@@ -347,8 +355,8 @@ int run_expand(int tokens, bool with_streams, std::uint32_t seed) {
                 want[i]             = double(x[static_cast<std::size_t>(t) * kHidden + d]) +
                                       (with_streams ? double(streams[i]) : 0.0);
             }
-    const std::string label =
-        std::string(with_streams ? "expand+streams" : "expand") + " T=" + std::to_string(tokens);
+    const std::string label = std::string(with_streams ? "expand+streams" : "expand") + " h" +
+                              std::to_string(kHidden) + " T=" + std::to_string(tokens);
     int failures = 0;
     if (with_streams) {
         // One FP32 rounding of an exact sum of two widened BF16 values.
@@ -378,37 +386,41 @@ int main() {
         return 77;
     }
     int failures = 0;
-    // Every narrow width has its own kernels (1..8), then the wide path.
-    for (const int tokens : {1, 2, 3, 6, 7, 8, 9, 16, 37}) {
-        failures += run_case(tokens, true, false, 4100u + tokens);
+    const int geometries[][2] = {{2560, 320}, {2048, 256}};
+    for (const auto& geometry : geometries) {
+        set_geometry(geometry[0], geometry[1]);
+        // Every narrow width has its own kernels (1..8), then the wide path.
+        for (const int tokens : {1, 2, 3, 6, 7, 8, 9, 16, 37}) {
+            failures += run_case(tokens, true, false, 4100u + tokens);
+        }
+        failures += run_case(1, false, false, 4200u);
+        failures += run_case(5, false, false, 4201u);
+        failures += run_case(4, true, true, 4300u);
+        // Fused write/read: both block-output dtypes, every narrow specialization, the GEMM seam,
+        // a prefill interior, the final mixer, and graph replays with changed stack/inject inputs.
+        for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 37}) {
+            failures += run_case(tokens, true, false, 4500u + tokens, true, tokens % 2 == 0);
+        }
+        failures += run_case(1, true, false, 4550u, true, true);
+        failures += run_case(8, true, false, 4551u, true, false);
+        failures += run_case(9, true, true, 4552u, true, true);
+        failures += run_case(5, false, false, 4553u, true, false);
+        failures += run_case(4, true, true, 4554u, true, false);
+        // Q8_0 matrices: the narrow kernels, the wide path's BF16 operands and FP32 inject rows,
+        // the final mixer, the fused write/read and a graph replay.
+        for (const int tokens : {1, 3, 8, 9, 37, 300}) {
+            failures += run_case(tokens, true, false, 4600u + tokens, false, false, true);
+        }
+        failures += run_case(1, false, false, 4650u, false, false, true);
+        failures += run_case(40, false, false, 4655u, false, false, true);
+        failures += run_case(2, true, false, 4651u, true, false, true);
+        failures += run_case(9, true, false, 4652u, true, true, true);
+        failures += run_case(4, true, true, 4653u, true, false, true);
+        failures += run_expand(1, false, 4400u);
+        failures += run_expand(7, false, 4401u);
+        failures += run_expand(1, true, 4402u);
+        failures += run_expand(9, true, 4403u);
     }
-    failures += run_case(1, false, false, 4200u);
-    failures += run_case(5, false, false, 4201u);
-    failures += run_case(4, true, true, 4300u);
-    // Fused write/read: both block-output dtypes, every narrow specialization, the GEMM seam,
-    // a prefill interior, the final mixer, and graph replays with changed stack/inject inputs.
-    for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 37}) {
-        failures += run_case(tokens, true, false, 4500u + tokens, true, tokens % 2 == 0);
-    }
-    failures += run_case(1, true, false, 4550u, true, true);
-    failures += run_case(8, true, false, 4551u, true, false);
-    failures += run_case(9, true, true, 4552u, true, true);
-    failures += run_case(5, false, false, 4553u, true, false);
-    failures += run_case(4, true, true, 4554u, true, false);
-    // Q8_0 matrices: the narrow kernels, the wide path's BF16 operands and FP32 inject rows,
-    // the final mixer, the fused write/read and a graph replay.
-    for (const int tokens : {1, 3, 8, 9, 37, 300}) {
-        failures += run_case(tokens, true, false, 4600u + tokens, false, false, true);
-    }
-    failures += run_case(1, false, false, 4650u, false, false, true);
-    failures += run_case(40, false, false, 4655u, false, false, true);
-    failures += run_case(2, true, false, 4651u, true, false, true);
-    failures += run_case(9, true, false, 4652u, true, true, true);
-    failures += run_case(4, true, true, 4653u, true, false, true);
-    failures += run_expand(1, false, 4400u);
-    failures += run_expand(7, false, 4401u);
-    failures += run_expand(1, true, 4402u);
-    failures += run_expand(9, true, 4403u);
     // Refusals: an unsupported geometry and an inject output without inject rows.
     bool refused = false;
     try {

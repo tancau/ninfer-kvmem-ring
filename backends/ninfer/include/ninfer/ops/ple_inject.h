@@ -33,7 +33,7 @@ namespace ninfer::ops {
  * and `history` becomes the last (taps - 1) * dilation positions of N. The oracle evaluates this
  * in FP64 from the represented inputs; the stack and history are compared as FP32. Splitting a
  * sequence into consecutive calls gives the same result as one call up to FP32 rounding. The
- * implemented geometry is streams 4, hidden 2560, taps 4, dilation 3.
+ * implemented geometry is streams 4, hidden 2560 or 2048, taps 4, dilation 3.
  */
 struct PleInjectWeights {
     const Tensor* norm_key   = nullptr;
@@ -42,7 +42,9 @@ struct PleInjectWeights {
     const Tensor* conv       = nullptr;
 };
 
+// The hidden width selects the geometry; the one-argument form is hidden 2560.
 [[nodiscard]] std::size_t ple_inject_workspace_bytes(std::int32_t tokens);
+[[nodiscard]] std::size_t ple_inject_workspace_bytes(std::int32_t tokens, std::int32_t hidden);
 
 void ple_inject(Tensor& stack, const Tensor& key, const Tensor& value,
                 const PleInjectWeights& weights, float eps, Tensor& history,
