@@ -520,16 +520,49 @@ __global__ void __launch_bounds__(kStreams * 32)
 
 // The wide path's inject rows over Q8_0, kept in FP32 like hc_down_kernel's: CTA (c, chunk) takes
 // row c for up to kColumnChunk tokens, warp w its run w, lane l the run's input vectors l + 32 m.
-__global__ void __launch_bounds__(kDownQ8Warps * 32)
+// The generic geometry's BF16 inject rows: one CTA per (stream, token), FP32 accumulation, the
+// same arithmetic hc_down_kernel does for the 2560 path.
+template <std::int32_t Hidden>
+__global__ void __launch_bounds__(256)
+    hc_inject_bf16_kernel(const float* __restrict__ normalized,
+                          const __nv_bfloat16* __restrict__ inject, int tokens,
+                          float* __restrict__ inject_weights) {
+    constexpr std::int32_t kWidth = kStreams * Hidden;
+    __shared__ float partial[8];
+    const int c        = blockIdx.x;
+    const int t        = blockIdx.y;
+    const float* x     = normalized + std::int64_t(t) * kWidth;
+    const __nv_bfloat16* w = inject + std::int64_t(c) * kWidth;
+    float sum          = 0.0f;
+    for (int i = threadIdx.x; i < kWidth; i += blockDim.x) {
+        sum = fmaf(__bfloat162float(w[i]), x[i], sum);
+    }
+    sum = warp_sum(sum);
+    if ((threadIdx.x & 31) == 0) { partial[threadIdx.x >> 5] = sum; }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < 8 ? partial[threadIdx.x] : 0.0f;
+        v       = warp_sum(v);
+        if (threadIdx.x == 0) {
+            inject_weights[std::int64_t(t) * kStreams + c] = 2.0f * sigmoid_f(v / kStreams);
+        }
+    }
+}
+
+template <std::int32_t Hidden>
+__global__ void __launch_bounds__(Hidden / 8)
     hc_inject_q8_kernel(const float* __restrict__ normalized, const std::uint8_t* __restrict__ inject,
                         int tokens, float* __restrict__ inject_weights) {
-    __shared__ __align__(16) std::uint8_t staged[kDownQ8Warps][kQ8RunBytes];
-    __shared__ float partial[kDownQ8Warps][kColumnChunk];
+    constexpr int kWarps            = Hidden / 256;
+    constexpr std::int32_t kWidth   = kStreams * Hidden;
+    constexpr std::int64_t kRowBytes = std::int64_t(kWidth) / kQ8Values * kQ8Bytes;
+    __shared__ __align__(16) std::uint8_t staged[kWarps][kQ8RunBytes];
+    __shared__ float partial[kWarps][kColumnChunk];
     const int c     = blockIdx.x;
     const int t0    = blockIdx.y * kColumnChunk;
     const int count = min(kColumnChunk, tokens - t0);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    store_q8_run(load_q8_run(inject + std::int64_t(c) * kDownQ8RowBytes +
+    store_q8_run(load_q8_run(inject + std::int64_t(c) * kRowBytes +
                                  std::int64_t(warp) * kQ8RunBytes,
                              lane),
                  staged[warp], lane);
@@ -560,7 +593,7 @@ __global__ void __launch_bounds__(kDownQ8Warps * 32)
     if (warp != 0 || lane >= count) { return; }
     float v = 0.0f;
 #pragma unroll
-    for (int w8 = 0; w8 < kDownQ8Warps; ++w8) { v += partial[w8][lane]; }
+    for (int w8 = 0; w8 < kWarps; ++w8) { v += partial[w8][lane]; }
     inject_weights[static_cast<std::int64_t>(t0 + lane) * kStreams + c] =
         2.0f * sigmoid_f(v / kStreams);
 }
@@ -877,7 +910,7 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         const __nv_bfloat16* up_w   = operand(weights.up, kLowrank, kWidth);
         normalize(stack, y, previous_inject, *weights.norm, eps, normalized_p, xn16, stream);
         if (has_inject && q8(weights.inject)) {
-            hc_inject_q8_kernel<<<dim3(kStreams, chunks), kDownQ8Warps * 32, 0, stream>>>(
+            hc_inject_q8_kernel<2560><<<dim3(kStreams, chunks), kDownQ8Warps * 32, 0, stream>>>(
                 normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
                 inject_out);
             CUDA_CHECK(cudaGetLastError());
@@ -1066,9 +1099,19 @@ void read_generic(const Tensor& stack, const Tensor* y, const Tensor* previous_i
                                       static_cast<__nv_bfloat16*>(mixed.data), mixed_count);
     CUDA_CHECK(cudaGetLastError());
     if (has_inject) {
-        const __nv_bfloat16* inject_w = operand(weights.inject, kStreams, kWidth);
-        gemm_bf16(stream, kStreams, tokens, kWidth, inject_w,
-                  static_cast<const __nv_bfloat16*>(normalized_bf16.data), inject_out);
+        if (q8(weights.inject)) {
+            // The FP32 GEMV keeps the Q8 product exact, as the 2560 fast path does.
+            hc_inject_q8_kernel<Hidden>
+                <<<dim3(kStreams, div_up(tokens, kColumnChunk)), Hidden / 8, 0, stream>>>(
+                    static_cast<const float*>(normalized.data),
+                    static_cast<const std::uint8_t*>(weights.inject.data), tokens, inject_out);
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            hc_inject_bf16_kernel<Hidden><<<dim3(kStreams, tokens), 256, 0, stream>>>(
+                static_cast<const float*>(normalized.data),
+                static_cast<const __nv_bfloat16*>(weights.inject.data), tokens, inject_out);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 }
 
