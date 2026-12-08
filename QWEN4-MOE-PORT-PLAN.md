@@ -1,0 +1,76 @@
+# Qwen4-35B-A3B 移植计划
+
+- **日期**：2026-12-09
+- **分支**：`qwen4-moe-tier0`（工作树 `I:\Bonsai-Project\infer-qwen4-moe`）
+- **基线**：`prod/dspine-20261129`（`4f9ee38c`）
+- **原则**：生产工作树 `I:\Bonsai-Project\ninfer-dspine-kvmem` 不改动；每步先离线验证，再上 GPU。
+
+## 目标
+
+让本地 NInfer 引擎在 RTX 3060 12 GB 上运行 Qwen4-35B-A3B
+（`Qwen4MoeForConditionalGeneration` / `qwen4_moe_text`），并逐步接回
+KVMem 与 DSpine。
+
+## 当前状态
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 架构/配置解析 | 完成 | `6e91ec5b`；Python 14 passed；C++ config test PASS |
+| PLE 几何 2560/2048 | 完成 | GPU `PASS ple_inject`（两套几何） |
+| Hyper-connection 几何 | BF16 完成 | GPU 全 BF16 用例通过（两套几何） |
+| HC Q8_0 inject/write | 待修 | 2048 下与 `2e-6` oracle 不符（Q8 被舍入为 BF16） |
+| MoE 内核 | 未开始 | 现有内核固定 top-10 / hidden 2560 / width 640 |
+| PLE n-gram 元数据 | 未开始 | `layer_multipliers[3]`、`ngram_heads_offsets[16]`、`ngram_heads_vocab_sizes[16]` 未处理 |
+| Vision | 未验证 | 真实视觉塔 hidden 1152、27 层、输出 2048 |
+| KVMem | 阻塞 | `engine.cpp` 明确拒绝 `qwen4_exp` |
+| DSpine | 阻塞 | `qwen4_exp` 只允许 `--spec mtp` |
+| 端到端权重 | 未下载 | 只有公开 index；权重需另行决定 |
+
+## 关键事实
+
+- 真实 config：40 层（3×GDN + 1×QSA ×10），256 专家，每 token 8 个，
+  hidden 2048，KV heads 2，head_dim 256，indexer budget 2048 / ratio 4，
+  hc_count 4 / hc_lowrank 256，PLE 2048，MTP 1 层，1M 原生上下文。
+- 张量名与现有转换器基本一致（text / MTP / MoE 堆叠专家 / PLE 投影 / Vision bias）。
+- PLE n-gram：`shard_0.weight = [1250028, 128]`，128 个 shard 合计
+  **160,003,584 行**，与本地推导的总行数一致；每头宽度 128。
+- Qwen3.5 MoE 的 `sparse_moe` 路径已经是 hidden 2048 / 256 experts / top-8 /
+  intermediate 512，与 Qwen4-35B-A3B 的专家几何一致。
+- GDN 内核按 heads 通用校验；q/k 16、value 32 合法。
+
+## 决策
+
+1. **MoE**：优先复用 Qwen3.5 `sparse_experts` 路径，而不是把
+   `qwen4_exp` 的 top-10 内核逐个改成 top-8；后者改动面更大且无现成测试。
+2. **KVMem**：先不使用。Qwen4 自带 QSA 稀疏选择，先以流式 KV 跑通；
+   KVMem 与 QSA 的整合单独立项。
+3. **DSpine**：先只做 MTP 草稿；DFlash drafter 需要单独研究。
+4. **量化**：先用 BF16 权重验证正确性，再评估 IQ4/其他量化。
+
+## 执行顺序
+
+1. 修通用路径的 Q8 inject（FP32 精确解码），HC 两套几何全绿。
+2. MoE：把 Qwen4 的专家运算接到 `sparse_moe`，先 BF16、device 专家。
+3. MoE：host/disk 专家驻留与 expert cache。
+4. PLE n-gram 三个元数据张量的语义与接入。
+5. 端到端文本 + MTP（流式 KV），再跑质量/长上下文。
+6. Vision。
+7. KVMem 决策与整合。
+8. DSpine drafter。
+
+## 验收标准
+
+- 每一步：离线编译通过；有 GPU 时空闲时跑对应单元/真机测试；
+  失败标签必须带几何/配置信息。
+- MoE 阶段：同一 prompt、同一 seed，Qwen4 输出与参考实现逐 token 对齐
+  （或给出明确的数值差异报告）。
+- 端到端：BFCL/长上下文/Vision/显存四项至少各有一份实测记录。
+
+## 证据记录
+
+| 日期 | 命令 | 结果 |
+|---|---|---|
+| 2026-12-09 | `pytest tests/convert/test_qwen4_exp.py` | 14 passed |
+| 2026-12-09 | `ninfer_qwen4_exp_config_test` | PASS |
+| 2026-12-09 | GPU `ple_inject_test`（2560/2048） | PASS |
+| 2026-12-09 | GPU `hyper_connection_test`（2560/2048） | BF16 PASS；Q8 inject/write 2048 失败 |
