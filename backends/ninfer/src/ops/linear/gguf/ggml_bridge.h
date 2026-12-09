@@ -236,7 +236,8 @@ struct MoeDecodeRecord {
     std::int32_t pairs[8] = {}, columns[8] = {};
 };
 struct MoeDecodePrepArgs {
-    const __nv_bfloat16* m = nullptr; // BF16 [tokens][2560]
+    const __nv_bfloat16* m = nullptr; // BF16 [tokens][k]
+    int k                  = 2560;    // hidden width of m
     int tokens             = 0;
     const std::int32_t* ids = nullptr; // [slots], the first stage's set (ids_a)
     int slots = 0, per_token = 10;
@@ -282,7 +283,8 @@ struct MoeDecodeUpArgs {
     int record_source              = 1;
 };
 struct MoeDecodeDownArgs {
-    int rows = 2560; // the down projection's outputs; its k is 640
+    int rows = 2560; // the down projection's outputs
+    int k    = 640;  // the middle width: the down projection's inputs
     // A slot is served from table_a when ids_a[slot] >= 0, else from table_b when ids_b[slot] >= 0.
     const std::int32_t* ids_a = nullptr; // null: all expert 0
     const std::int32_t* ids_b = nullptr;
