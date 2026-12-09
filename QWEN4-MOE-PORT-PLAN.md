@@ -41,6 +41,29 @@ KVMem 与 DSpine。
   intermediate 512，与 Qwen4-35B-A3B 的专家几何一致。
 - GDN 内核按 heads 通用校验；q/k 16、value 32 合法。
 
+## 目标 GGUF（GSQ-RCO IQ3_XXS，2026-12-09 头部核对）
+
+- 仓库：`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`
+- 选择：文本 IQ3_XXS 15.54 GB（3.25 bpw，任务均值 100.2% of base）
+  + ngram Q8_0 21.76 GB（mmap）
+  + mmproj BF16 0.90 GB
+- 下载目录：`I:\Bonsai-Project\qwen4-models`
+- GGUF 头部：`general.architecture = qwen4exp`，911 张量，41 个 block
+- 元数据：hidden 2048、head_count 16、kv heads 2、key/value 256、
+  expert_count 256、expert_used_count 8、ffn 512、shared 512、
+  ssm inner 4096、time_step_rank 32、group_count 16、
+  hc count 4 / low_rank 256、indexer 4/128/2048、
+  `ple.layers=[1]`、ngram 3/8、head width 128；
+  GGUF 还直接携带 `ple.layer_multipliers`、`head_offsets`、`head_vocab_sizes`
+- 与本地转换器的具体差异：
+  - `hc_attn_down_inject.weight` `[8192, 260]`：down 256 行 + inject 4 行融合
+  - `attn_q.weight` `[2048, 8192]`：query 4096 + gate 4096 融合
+  - `attn_qkv_gate.weight` `[2048, 12288]`：GDN 的 qkv 与 z 融合
+  - `ssm_beta_alpha.weight` `[2048, 64]`：a 32 + b 32 融合
+  - `ffn_{gate,up,down}_exps.weight` 是 `[..., 256]` 的三维堆叠专家
+  - ngram 表在 split 的第 2 个文件，主文件不含它
+  - MTP 张量为 `blk.N.nextn.*`；最终 mixer 为 `output_hc_*`
+
 ## 决策
 
 1. **MoE**：优先复用 Qwen3.5 `sparse_experts` 路径，而不是把
