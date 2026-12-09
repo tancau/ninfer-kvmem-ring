@@ -42,6 +42,13 @@ KVMem 与 DSpine。
 
 1. **MoE**：优先复用 Qwen3.5 `sparse_experts` 路径，而不是把
    `qwen4_exp` 的 top-10 内核逐个改成 top-8；后者改动面更大且无现成测试。
+   证据：`include/ninfer/ops/sparse_moe.h` 明确写明该 Op 就是为
+   “exact future 35B-A3B geometry” 实现：BF16 x `[2048,T]`、256 个路由专家、
+   top-8、一个常开 shared expert，权重形状为 router/shared gate `[257,2048]`、
+   routed gate/up `[256*1024,2048]`、routed down `[256*2048,512]`、
+   shared gate/up `[1024,2048]`、shared down `[2048,512]`。
+   待解决：`sparse_moe` 只有 `AddResidual` epilogue，而 Qwen4 的 MoE 输出经
+   hyper-connection 写回；接入时需要处理残差语义和 BF16/FP32 类型。
 2. **KVMem**：先不使用。Qwen4 自带 QSA 稀疏选择，先以流式 KV 跑通；
    KVMem 与 QSA 的整合单独立项。
 3. **DSpine**：先只做 MTP 草稿；DFlash drafter 需要单独研究。
