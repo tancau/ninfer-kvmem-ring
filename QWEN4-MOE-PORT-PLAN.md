@@ -61,6 +61,22 @@ KVMem 与 DSpine。
 1. 修通用路径的 Q8 inject（FP32 精确解码），HC 两套几何全绿。
 2. MoE：把 Qwen4 的专家运算接到 `sparse_moe`，先 BF16、device 专家。
 3. MoE：host/disk 专家驻留与 expert cache。
+   - **GGUF decode bridge 参数化清单**（2048 实测报非法访问，已定位）：
+     - `src/ops/linear/gguf/ggml_bridge_vec.cuh`
+       - `kDecodeK = 2560` → 模板 `Hidden`（up / prep）
+       - `moe_decode_down_kernel` 与 `moe_decode_down_rows_kernel` 内的
+         `kWidth = 640` → 模板 `Width`
+         - `moe_decode_up_kernel` 的 `kMiddle = 640` 同步
+       - `kDownSlots = kDecodeTokens * 10` 可保持 80（top-k ≤ 10 的上限，top-8 兼容）
+       - `moe_decode_up_chunk` / `moe_decode_down_chunk` / `moe_decode_prep_kernel`
+         及其 launch 函数需要按几何分派
+     - `src/ops/linear/gguf/ggml_bridge.h`
+       - `MoeDecodeDownArgs` 与 `MoeDecodePrepArgs` 需要新增 `k`（默认 640 / 2560），
+         否则 launch 无法知道几何
+     - `src/ops/moe_experts/moe_experts_gguf.cu`
+       - 重新应用运行时 `Geometry`（hidden/width/top-k），并填充上述字段
+   - 上层 `moe_experts_gguf.cu` 的 `Geometry` 改造已尝试并编译通过，但因下层 bridge
+     仍是 2560/640，2048 测试失败，已撤回。
 4. PLE n-gram 三个元数据张量的语义与接入。
 5. 端到端文本 + MTP（流式 KV），再跑质量/长上下文。
 6. Vision。
