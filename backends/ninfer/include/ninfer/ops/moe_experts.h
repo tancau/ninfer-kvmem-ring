@@ -68,6 +68,10 @@ struct GgufExpertTable {
 struct GgufMoeWeights {
     GgufExpertTable gate, up, down;
     GgufExpertTable shared_gate, shared_up, shared_down;
+    // The text geometry these banks belong to (Flash-Next 2560/640/top-10 by default).
+    std::int32_t hidden = 2560;
+    std::int32_t width  = 640;
+    std::int32_t top_k  = 10;
     // Entries of the routed tables: 512, or the 256 an expert-pruned release keeps.
     std::int32_t experts = 512;
     // Every entry in device memory, zeros past each down bank (see above).
@@ -75,6 +79,10 @@ struct GgufMoeWeights {
 };
 
 [[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens);
+[[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens,
+                                                          std::int32_t hidden,
+                                                          std::int32_t width,
+                                                          std::int32_t top_k);
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
                       const Tensor& shared, const GgufMoeWeights& banks, WorkspaceArena& workspace,
                       Tensor& y, cudaStream_t stream);
@@ -92,6 +100,7 @@ void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
  */
 struct GgufMoeStage {
     std::int32_t tokens       = 0;
+    std::int32_t hidden       = 0;
     void* activation          = nullptr;
     unsigned long long* fixed = nullptr;
 };
@@ -129,7 +138,10 @@ struct GgufMoeSide {
  */
 struct GgufMoeDecode {
     std::int32_t tokens       = 0;
-    void* middle              = nullptr; // BF16 [tokens * 10][640]
+    std::int32_t hidden       = 0;
+    std::int32_t width        = 0;
+    std::int32_t top_k        = 0;
+    void* middle              = nullptr; // BF16 [tokens * top-k][width]
     void* shared_middle       = nullptr; // BF16 [tokens][640]
     unsigned long long* fixed = nullptr; // [tokens][2560] and a completion counter
     // The call's preparation: every slot's pairs, the tokens' inputs and the pairs' middles
@@ -142,6 +154,10 @@ struct GgufMoeDecode {
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens);
+[[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens,
+                                                                 std::int32_t hidden,
+                                                                 std::int32_t width,
+                                                                 std::int32_t top_k);
 [[nodiscard]] GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
                                                           const Tensor& shared,
                                                           const GgufMoeWeights& banks,

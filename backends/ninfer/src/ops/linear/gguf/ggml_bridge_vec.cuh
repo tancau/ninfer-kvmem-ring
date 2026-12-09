@@ -1263,7 +1263,7 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
         for (int o = 16; o > 0; o >>= 1) { qtotal += __shfl_xor_sync(0xFFFFFFFFu, qtotal, o); }
         const int pair  = pairs[j];
         const int g     = blockIdx.x; // the group: 32 rows
-        constexpr int kMiddle = 640, groups = kMiddle / QK8_1;
+        const int kMiddle = p.rows, groups = kMiddle / QK8_1;
         // Transposed: value v of a 16-value half h sits at word 4h + v % 4, byte (v % 16) / 4.
         const int at = p.middle_transposed
                            ? (lane >> 4) * 16 + (lane & 3) * 4 + ((lane >> 2) & 3)
@@ -1688,7 +1688,11 @@ template <ggml_type type>
 void moe_decode_prep_launch(const MoeDecodePrepArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0 || args.tokens > vec::kDecodeTokens || args.slots <= 0 ||
         args.records == nullptr || args.qs == nullptr) {
-        throw std::invalid_argument("gguf moe decode: invalid preparation");
+        throw std::invalid_argument(
+            "gguf moe decode: invalid preparation (tokens " + std::to_string(args.tokens) +
+            ", slots " + std::to_string(args.slots) + ", k " + std::to_string(args.k) +
+            ", records " + (args.records != nullptr ? "set" : "null") + ", qs " +
+            (args.qs != nullptr ? "set" : "null") + ")");
     }
     if (args.k == 2048) { return moe_decode_prep_dispatch<type, 2048>(args, stream); }
     if (args.k == 2560) { return moe_decode_prep_dispatch<type, 2560>(args, stream); }

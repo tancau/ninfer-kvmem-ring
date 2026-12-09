@@ -21,7 +21,8 @@ KVMem 与 DSpine。
 | HC Q8_0 inject/write | 完成 | 改用精确 FP32 inject 内核后，GPU 全用例通过 |
 | MoE 路由 | 完成 | hidden 2048/2560、top-k 8/10；GPU `PASS moe_route` |
 | MoE 专家（BF16 oracle 路径） | 完成 | hidden 2048/2560、top-k 8/10、width 512/640；GPU `PASS moe_experts_bf16` |
-| MoE 专家（GGUF / native 生产路径） | 未开始 | 现有内核固定 top-10 / hidden 2560 / width 640 |
+| MoE 专家（GGUF 生产路径） | 完成 | hidden 2048/2560、top-k 8/10、width 512/640；GPU `moe_experts_gguf_test` PASS |
+| MoE 专家（native 生产路径） | 未开始 | 现有内核固定 top-10 / hidden 2560 / width 640 |
 | PLE n-gram 元数据 | 无需改动 | checkpoint 的 `layer_multipliers[3]`、`ngram_heads_offsets[16]`、`ngram_heads_vocab_sizes[16]` 与本地推导逐值一致（可加可选校验） |
 | Vision | 未验证 | 真实视觉塔 hidden 1152、27 层、输出 2048 |
 | KVMem | 阻塞 | `engine.cpp` 明确拒绝 `qwen4_exp` |
@@ -102,3 +103,5 @@ KVMem 与 DSpine。
 | 2026-12-09 | GPU `moe_route_test`（2560/top10、2048/top8） | PASS |
 | 2026-12-09 | checkpoint PLE 元数据 vs 本地推导 | multipliers / vocab sizes / offsets 全部一致 |
 | 2026-12-09 | GPU `moe_experts_bf16_test`（2560/top10、2048/top8） | PASS |
+| 2026-12-09 | GPU `moe_experts_gguf_test`（2560/top10、2048/top8） | PASS |
+| 2026-12-09 | GPU `ple_inject` / `hyper_connection` / `moe_route` 全量构建回归 | PASS |

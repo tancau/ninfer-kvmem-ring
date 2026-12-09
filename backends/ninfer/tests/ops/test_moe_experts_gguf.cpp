@@ -37,7 +37,15 @@ namespace {
 
 using namespace ninfer;
 
-constexpr int kHidden = 2560, kWidth = 640, kExperts = 512, kTopK = 10;
+// The geometries the operator implements; every use below is a run-time size.
+int kHidden = 2560, kWidth = 640, kExperts = 512, kTopK = 10;
+
+void set_geometry(int hidden, int width, int experts, int top) {
+    kHidden  = hidden;
+    kWidth   = width;
+    kExperts = experts;
+    kTopK    = top;
+}
 
 // Independent stored Q2_0 decoder: binary16 multiplier and four adjacent 2-bit codes per byte.
 // Do not use the production GPU decoder to construct this format's mathematical oracle.
@@ -232,7 +240,8 @@ int run_case(const Case& c, std::uint32_t seed) {
     }
     for (const auto& [tokens, device_resident] : calls) {
         const ops::GgufMoeWeights banks{gate.view(),  up.view(),  down.view(), sgate.view(),
-                                        sup.view(),   sdown.view(), kExperts,  device_resident};
+                                        sup.view(),   sdown.view(), kHidden, kWidth, kTopK,
+                                        kExperts, device_resident};
         std::normal_distribution<float> normal(0.0f, 1.0f);
         std::uniform_real_distribution<float> unit(0.05f, 1.0f);
         std::vector<__nv_bfloat16> m(std::size_t(kHidden) * tokens);
@@ -261,7 +270,8 @@ int run_case(const Case& c, std::uint32_t seed) {
         Tensor t_m(d_m.p, DType::BF16, {kHidden, tokens}),
             t_ids(d_ids.p, DType::I32, {kTopK, tokens}), t_w(d_w.p, DType::FP32, {kTopK, tokens}),
             t_s(d_s.p, DType::FP32, {tokens}), t_y(d_y.p, DType::FP32, {kHidden, tokens});
-        WorkspaceArena workspace(ops::moe_experts_gguf_workspace_bytes(tokens) + (1U << 20));
+        WorkspaceArena workspace(
+            ops::moe_experts_gguf_workspace_bytes(tokens, kHidden, kWidth, kTopK) + (1U << 20));
         ops::moe_experts_gguf(t_m, t_ids, t_w, t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf");
         std::vector<float> got(std::size_t(kHidden) * tokens);
@@ -536,6 +546,16 @@ int main() {
         int failures       = 0;
         std::uint32_t seed = 4242;
         for (const auto& c : cases) { failures += run_case(c, seed++); }
+        // The Qwen4-35B-A3B geometry: hidden 2048, expert width 512, top-8 of 256 experts.
+        set_geometry(2048, 512, 256, 8);
+        const std::vector<Case> qwen4_cases = {
+            {"qwen4 q2_0 bank", Q::GGUF_Q2_0, Q::GGUF_Q2_0, Q::GGUF_Q2_0,
+             Q::GGUF_IQ4_XS, Q::GGUF_Q3_K, Q::GGUF_Q5_0, 8, {1, 8, 9, 16}, 8},
+            {"qwen4 iq4_xs dense routing", Q::GGUF_IQ4_XS, Q::GGUF_IQ4_XS,
+             Q::GGUF_IQ4_NL, Q::GGUF_Q5_K, Q::GGUF_Q5_K, Q::GGUF_IQ4_NL,
+             2, {8, 24}, 12},
+        };
+        for (const auto& c : qwen4_cases) { failures += run_case(c, seed++); }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " MoE experts GGUF\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
