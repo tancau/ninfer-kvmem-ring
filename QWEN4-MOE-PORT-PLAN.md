@@ -70,6 +70,11 @@ KVMem 与 DSpine。
     Flash-Next 的值，`configure()` 的 `_FIXED` 会拒绝 35B 文件。
   - 好消息：`attention_rows()` 已实现 `attn_q` 的 head 交错拆分，
     `untiled_rows(base)` 支持偏移，融合张量的拆分机制已具备。
+  - 但 `ternary.py` 的 `tiled_to_grouped_permutation()` / `untiled_rows()` /
+    `untiled_heads()` 读的是 ternary 模块自己的 `GDN_VALUE_HEADS = 48`，
+    只在 `qwen4_exp_gguf.py` 里覆盖同名变量不会生效；几何必须下推到这些 helper。
+  - 因此转换器适配是一次跨 `qwen4_exp_gguf.py`、`ternary.py` 及其测试的
+    几何贯穿式重构，而不是单文件小改。
 
 ## 决策
 
