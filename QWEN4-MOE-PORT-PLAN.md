@@ -57,9 +57,11 @@ KVMem 与 DSpine。
   GGUF 还直接携带 `ple.layer_multipliers`、`head_offsets`、`head_vocab_sizes`
 - 与本地转换器的具体差异：
   - `hc_attn_down_inject.weight` `[8192, 260]`：down 256 行 + inject 4 行融合
-  - `attn_q.weight` `[2048, 8192]`：query 4096 + gate 4096 融合
-  - `attn_qkv_gate.weight` `[2048, 12288]`：GDN 的 qkv 与 z 融合
-  - `ssm_beta_alpha.weight` `[2048, 64]`：a 32 + b 32 融合
+    （llama.cpp `qwen4exp.cpp`：`n_lo = ne[1] - hc`，down 在前、inject 在后）
+  - `attn_q.weight` `[2048, 8192]`：query 与 gate **按 head 交错**
+    （每个 head 先 256 行 query，再 256 行 gate；不是简单的前后半）
+  - `attn_qkv_gate.weight` `[2048, 12288]`：GDN 的 qkv 8192 在前、z 4096 在后
+  - `ssm_beta_alpha.weight` `[2048, 64]`：beta 32 行在前、alpha 32 行在后
   - `ffn_{gate,up,down}_exps.weight` 是 `[..., 256]` 的三维堆叠专家
   - ngram 表在 split 的第 2 个文件，主文件不含它
   - MTP 张量为 `blk.N.nextn.*`；最终 mixer 为 `output_hc_*`
