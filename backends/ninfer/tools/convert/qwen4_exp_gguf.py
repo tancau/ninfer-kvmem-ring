@@ -217,13 +217,14 @@ def mtp_header() -> dict:
     }
 
 
-def untiled_heads(value_heads: int = GDN_VALUE_HEADS) -> RowMap:
-    """Grouped value heads of a [heads, k] matrix (one row per head) stored tiled."""
+def untiled_heads(base: int = 0, value_heads: int | None = None) -> RowMap:
+    """Grouped value heads of a [heads, k] matrix (one row per head) stored tiled, starting at
+    source row `base`."""
 
     permutation = tiled_to_grouped_permutation(value_heads)
 
     def select(begin: int, end: int) -> np.ndarray:
-        return permutation[np.arange(begin, end, dtype=np.int64)]
+        return base + permutation[np.arange(begin, end, dtype=np.int64)]
 
     return select
 
@@ -485,16 +486,17 @@ def bf16_matrix_source(
     return _bf16_rows(gguf, tensor, shape, rows()), False
 
 
-def hc_matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> LogicalSource:
+def hc_matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int],
+                     select: RowMap = rows()) -> LogicalSource:
     """A hyper-connection matrix as ggml Q8_0 rows, which its kernels read: the stored blocks when
     the GGUF keeps Q8_0, otherwise its values (BF16 words exactly, other blocks decoded) quantized by
-    ggml's quantize_row_q8_0_ref."""
+    ggml's quantize_row_q8_0_ref. `select` picks the source rows."""
 
     info = gguf.info(tensor)
     if info.type_id == GGML_Q8_0:
-        return block_source(gguf, tensor, shape, rows())
-    stored = (block_source(gguf, tensor, shape, rows()) if info.type_id in GGUF_FORMATS_BY_TYPE
-              else _bf16_rows(gguf, tensor, shape, rows()))
+        return block_source(gguf, tensor, shape, select)
+    stored = (block_source(gguf, tensor, shape, select) if info.type_id in GGUF_FORMATS_BY_TYPE
+              else _bf16_rows(gguf, tensor, shape, select))
     columns = shape[1]
     empty = torch.empty(0, dtype=torch.float16)
 
@@ -566,12 +568,24 @@ def mtp_sources(gguf: GGUFFile, experts: int) -> dict[str, tuple[LogicalSource, 
 
     def hc(prefix: str, stored: str, inject: bool):
         direct(prefix + "norm", _norm(gguf, stored + "norm.weight", True))
-        out[prefix + "down"] = hc_matrix_source(gguf, stored + "down.weight", (LOWRANK, WIDTH)), True
+        fused = stored + "down_inject.weight"
+        if fused in gguf.tensors:
+            # One bank: the down rows first, then the four inject rows.
+            out[prefix + "down"] = hc_matrix_source(gguf, fused, (LOWRANK, WIDTH), rows(0)), True
+        else:
+            out[prefix + "down"] = (
+                hc_matrix_source(gguf, stored + "down.weight", (LOWRANK, WIDTH)), True
+            )
         out[prefix + "up"] = hc_matrix_source(gguf, stored + "up.weight", (WIDTH, LOWRANK)), True
         if inject:
-            out[prefix + "inject"] = (
-                hc_matrix_source(gguf, stored + "inject.weight", (STREAMS, WIDTH)), True
-            )
+            if fused in gguf.tensors:
+                out[prefix + "inject"] = (
+                    hc_matrix_source(gguf, fused, (STREAMS, WIDTH), rows(LOWRANK)), True
+                )
+            else:
+                out[prefix + "inject"] = (
+                    hc_matrix_source(gguf, stored + "inject.weight", (STREAMS, WIDTH)), True
+                )
 
     direct("mtp/embedding_norm", _norm(gguf, n + "enorm.weight", True))
     direct("mtp/hidden_norm", _norm(gguf, n + "hnorm.weight", True))
@@ -635,12 +649,23 @@ def text_sources(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | 
 
     def hc(prefix: str, stored: str, inject: bool):
         direct(prefix + "norm", _norm(gguf, stored + "norm.weight", True))
-        out[prefix + "down"] = hc_matrix_source(gguf, stored + "down.weight", (LOWRANK, WIDTH)), True
+        fused = stored + "down_inject.weight"
+        if fused in gguf.tensors:
+            out[prefix + "down"] = hc_matrix_source(gguf, fused, (LOWRANK, WIDTH), rows(0)), True
+        else:
+            out[prefix + "down"] = (
+                hc_matrix_source(gguf, stored + "down.weight", (LOWRANK, WIDTH)), True
+            )
         out[prefix + "up"] = hc_matrix_source(gguf, stored + "up.weight", (WIDTH, LOWRANK)), True
         if inject:
-            out[prefix + "inject"] = (
-                hc_matrix_source(gguf, stored + "inject.weight", (STREAMS, WIDTH)), True
-            )
+            if fused in gguf.tensors:
+                out[prefix + "inject"] = (
+                    hc_matrix_source(gguf, fused, (STREAMS, WIDTH), rows(LOWRANK)), True
+                )
+            else:
+                out[prefix + "inject"] = (
+                    hc_matrix_source(gguf, stored + "inject.weight", (STREAMS, WIDTH)), True
+                )
 
     matrix("text/token_embedding", "token_embd.weight", (VOCABULARY, HIDDEN))
     matrix("text/output_head", "output.weight", (VOCABULARY, HIDDEN))
@@ -666,16 +691,28 @@ def text_sources(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | 
             direct(i + "key_norm", _norm(gguf, g + "indexer.k_norm.weight", True))
         else:
             n = p + "gdn/"
-            qkv = g + "attn_qkv.weight"
+            fused = g + "attn_qkv_gate.weight"
+            if fused in gguf.tensors:
+                # One bank: q/k/v first, then the z rows.
+                qkv, z_source, z_base = fused, fused, GDN_CHANNELS
+            else:
+                qkv, z_source, z_base = g + "attn_qkv.weight", g + "attn_gate.weight", 0
             matrix(n + "query", qkv, (GDN_KEY_DIM, HIDDEN))
             matrix(n + "key", qkv, (GDN_KEY_DIM, HIDDEN), rows(GDN_KEY_DIM))
             matrix(n + "value", qkv, (GDN_VALUE_DIM, HIDDEN), untiled_rows(2 * GDN_KEY_DIM))
-            matrix(n + "z", g + "attn_gate.weight", (GDN_VALUE_DIM, HIDDEN), untiled_rows(0))
+            matrix(n + "z", z_source, (GDN_VALUE_DIM, HIDDEN), untiled_rows(z_base))
             # Tiled input columns: the Use gathers the grouped activation (tiled_input_columns).
             matrix(n + "output", g + "ssm_out.weight", (HIDDEN, GDN_VALUE_DIM))
-            for role, tensor in (("a_projection", "ssm_alpha.weight"),
-                                 ("b_projection", "ssm_beta.weight")):
-                matrix(n + role, g + tensor, (GDN_VALUE_HEADS, HIDDEN), untiled_heads())
+            fused_ba = g + "ssm_beta_alpha.weight"
+            if fused_ba in gguf.tensors:
+                # One bank: the beta rows first, then the alpha rows.
+                matrix(n + "b_projection", fused_ba, (GDN_VALUE_HEADS, HIDDEN), untiled_heads(0))
+                matrix(n + "a_projection", fused_ba, (GDN_VALUE_HEADS, HIDDEN),
+                       untiled_heads(GDN_VALUE_HEADS))
+            else:
+                for role, tensor in (("a_projection", "ssm_alpha.weight"),
+                                     ("b_projection", "ssm_beta.weight")):
+                    matrix(n + role, g + tensor, (GDN_VALUE_HEADS, HIDDEN), untiled_heads())
             ssm_a = untile(_words(gguf, g + "ssm_a"), 1).astype(np.float64)
             if not np.all(ssm_a < 0):
                 raise ValueError(f"{g}ssm_a must be strictly negative (-exp(A_log))")

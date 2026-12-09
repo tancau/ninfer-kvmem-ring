@@ -191,8 +191,8 @@ def sign_auxiliary(signs: torch.Tensor) -> AuxiliaryValue:
     return AuxiliaryValue("bf16", (int(signs.numel()),), words.astype("<i2").tobytes())
 
 
-def tiled_to_grouped_permutation(value_heads: int = GDN_VALUE_HEADS,
-                                 key_heads: int = GDN_KEY_HEADS) -> np.ndarray:
+def tiled_to_grouped_permutation(value_heads: int | None = None,
+                                 key_heads: int | None = None) -> np.ndarray:
     """For grouped value head `h = k * per_key + r`, the exporter's tiled position `r * key_heads + k`.
 
     llama.cpp's exporter stores value heads tiled so that a plain repeat broadcasts the key
@@ -201,14 +201,18 @@ def tiled_to_grouped_permutation(value_heads: int = GDN_VALUE_HEADS,
     uses the same formula.
     """
 
+    value_heads = GDN_VALUE_HEADS if value_heads is None else value_heads
+    key_heads = GDN_KEY_HEADS if key_heads is None else key_heads
     heads = np.arange(value_heads)
     per_key = value_heads // key_heads
     return (heads % per_key) * key_heads + heads // per_key
 
 
-def untile(array: np.ndarray, head_dim: int, value_heads: int = GDN_VALUE_HEADS) -> np.ndarray:
+def untile(array: np.ndarray, head_dim: int,
+           value_heads: int | None = None) -> np.ndarray:
     """Reorder axis 0 from the tiled value-head order back to grouped."""
 
+    value_heads = GDN_VALUE_HEADS if value_heads is None else value_heads
     if array.shape[0] != value_heads * head_dim:
         raise ValueError(
             f"axis 0 has {array.shape[0]} entries, expected {value_heads * head_dim}"
@@ -238,7 +242,7 @@ def attention_rows(gate: bool) -> RowMap:
     return select
 
 
-def untiled_rows(base: int, value_heads: int = GDN_VALUE_HEADS) -> RowMap:
+def untiled_rows(base: int, value_heads: int | None = None) -> RowMap:
     """Grouped value-head rows of a tiled family starting at source row `base`."""
 
     permutation = tiled_to_grouped_permutation(value_heads)
