@@ -50,6 +50,7 @@ from .ternary import (
     GDN_CHANNELS,
     GDN_HEAD_DIM,
     GDN_KEY_DIM,
+    GDN_KEY_HEADS,
     GDN_VALUE_DIM,
     GDN_VALUE_HEADS,
     RowMap,
@@ -60,7 +61,6 @@ from .ternary import (
     untile,
     untiled_rows,
 )
-from .gguf_blocks import tiled_input_columns
 
 HIDDEN = 2560
 LAYERS = 48
@@ -104,12 +104,13 @@ class Profile:
     expert_used: int
     gdn_value_heads: int
     vocabulary: int
+    fused_banks: bool = False
 
 
 FLASH_NEXT = Profile("flash-next", 2560, 48, 320, 512, 640, 640, 24, 2, 256, 4, 128, 160, 16, 10,
-                     48, 248320)
+                     48, 248320, False)
 QWEN4_MOE = Profile("qwen4-moe", 2048, 40, 256, 256, 512, 512, 16, 2, 256, 4, 128, 128, 16, 8,
-                    32, 248320)
+                    32, 248320, True)
 PROFILES = (FLASH_NEXT, QWEN4_MOE)
 
 
@@ -154,12 +155,13 @@ def apply_profile(profile: Profile) -> None:
     GDN_CHANNELS = 2 * GDN_KEY_DIM + GDN_VALUE_DIM
     MTP_BLOCK = LAYERS
 
-def expected_header() -> dict:
-    """The text GGUF's metadata, for the selected profile."""
+def expected_header(mtp: bool = False) -> dict:
+    """The text GGUF's metadata, for the selected profile. A release that embeds its MTP block in
+    the same shard declares one more block."""
 
     return {
         "general.architecture": "qwen4exp",
-        "qwen4exp.block_count": LAYERS,
+        "qwen4exp.block_count": LAYERS + (1 if mtp else 0),
         "qwen4exp.embedding_length": HIDDEN,
         "qwen4exp.attention.head_count": HEAD_COUNT,
         "qwen4exp.attention.head_count_kv": KV_ROWS // HEAD_DIM,
@@ -229,6 +231,16 @@ def untiled_heads(base: int = 0, value_heads: int | None = None) -> RowMap:
     return select
 
 
+def tiled_input_columns() -> np.ndarray:
+    """For each stored `ssm_out` column (tiled value heads), its grouped activation element."""
+
+    columns = np.arange(GDN_VALUE_DIM, dtype=np.int64)
+    tiled_head, lane = columns // GDN_HEAD_DIM, columns % GDN_HEAD_DIM
+    per_key = GDN_VALUE_HEADS // GDN_KEY_HEADS
+    grouped_head = (tiled_head % GDN_KEY_HEADS) * per_key + tiled_head // GDN_KEY_HEADS
+    return (grouped_head * GDN_HEAD_DIM + lane).astype(np.int32)
+
+
 def full_attention(layer: int) -> bool:
     return layer % 4 == 3
 
@@ -241,11 +253,30 @@ def _hc(prefix: str) -> dict[str, tuple[tuple[int, ...], str]]:
     }
 
 
+def _hyper_connection_tensors(prefix: str, fused: bool, inject: bool
+                              ) -> dict[str, tuple[tuple[int, ...], str]]:
+    """One hyper-connection bank: norm, down (with the inject rows when fused) and up."""
+
+    out = {
+        prefix + "norm.weight": ((WIDTH,), "direct"),
+        prefix + "up.weight": ((WIDTH, LOWRANK), MATRIX),
+    }
+    if fused:
+        out[prefix + "down_inject.weight"] = (
+            (LOWRANK + STREAMS if inject else LOWRANK, WIDTH), MATRIX)
+    else:
+        out[prefix + "down.weight"] = ((LOWRANK, WIDTH), MATRIX)
+        if inject:
+            out[prefix + "inject.weight"] = ((STREAMS, WIDTH), MATRIX)
+    return out
+
+
 def expected_tensors(
-    ple_layers: tuple[int, ...] = (1,), experts: int = EXPERTS
+    ple_layers: tuple[int, ...] = (1,), experts: int = EXPERTS, fused: bool = False
 ) -> dict[str, tuple[tuple[int, ...], str]]:
     """Row-major shape and kind of every tensor of the model shard; an expert-pruned release keeps
-    `experts` of the 512 (and one router row for each)."""
+    `experts` of the 512 (and one router row for each). `fused` selects the releases that pack the
+    hyper-connection down and inject rows (and the GDN qkv/gate and beta/alpha) into one tensor."""
 
     out = {
         "token_embd.weight": ((VOCABULARY, HIDDEN), MATRIX),
@@ -257,12 +288,7 @@ def expected_tensors(
     for layer in range(LAYERS):
         p = f"blk.{layer}."
         for half in ("attn", "ffn"):
-            out |= {
-                p + f"hc_{half}_norm.weight": ((WIDTH,), "direct"),
-                p + f"hc_{half}_down.weight": ((LOWRANK, WIDTH), MATRIX),
-                p + f"hc_{half}_up.weight": ((WIDTH, LOWRANK), MATRIX),
-                p + f"hc_{half}_inject.weight": ((STREAMS, WIDTH), MATRIX),
-            }
+            out |= _hyper_connection_tensors(p + f"hc_{half}_", fused, inject=True)
         out |= {
             p + "ffn_gate_inp.weight": ((experts, HIDDEN), MATRIX),
             p + "ffn_gate_inp_shexp.weight": ((HIDDEN,), "direct"),
@@ -288,16 +314,19 @@ def expected_tensors(
             }
         else:
             out |= {
-                p + "attn_qkv.weight": ((GDN_CHANNELS, HIDDEN), MATRIX),
-                p + "attn_gate.weight": ((GDN_VALUE_DIM, HIDDEN), MATRIX),
+                p + ("attn_qkv_gate.weight" if fused else "attn_qkv.weight"):
+                    ((GDN_CHANNELS + GDN_VALUE_DIM if fused else GDN_CHANNELS, HIDDEN), MATRIX),
                 p + "ssm_out.weight": ((HIDDEN, GDN_VALUE_DIM), MATRIX),
-                p + "ssm_alpha.weight": ((GDN_VALUE_HEADS, HIDDEN), MATRIX),
-                p + "ssm_beta.weight": ((GDN_VALUE_HEADS, HIDDEN), MATRIX),
+                p + ("ssm_beta_alpha.weight" if fused else "ssm_beta.weight"):
+                    ((2 * GDN_VALUE_HEADS if fused else GDN_VALUE_HEADS, HIDDEN), MATRIX),
                 p + "ssm_a": ((GDN_VALUE_HEADS,), "direct"),
                 p + "ssm_dt.bias": ((GDN_VALUE_HEADS,), "direct"),
                 p + "ssm_conv1d.weight": ((GDN_CHANNELS, 4), "direct"),
                 p + "ssm_norm.weight": ((GDN_HEAD_DIM,), "direct"),
             }
+            if not fused:
+                out[p + "attn_gate.weight"] = ((GDN_VALUE_DIM, HIDDEN), MATRIX)
+                out[p + "ssm_alpha.weight"] = ((GDN_VALUE_HEADS, HIDDEN), MATRIX)
         if layer in ple_layers:
             out |= {
                 p + "ple_key.weight": ((WIDTH, HIDDEN), MATRIX),
@@ -310,17 +339,13 @@ def expected_tensors(
     return out
 
 
-def _qsa_layer(p: str, experts: int) -> dict[str, tuple[tuple[int, ...], str]]:
+def _qsa_layer(p: str, experts: int, fused: bool = False
+               ) -> dict[str, tuple[tuple[int, ...], str]]:
     """A sparse-attention block's tensors with their MoE (the MTP block's layer)."""
 
     out = {}
     for half in ("attn", "ffn"):
-        out |= {
-            p + f"hc_{half}_norm.weight": ((WIDTH,), "direct"),
-            p + f"hc_{half}_down.weight": ((LOWRANK, WIDTH), MATRIX),
-            p + f"hc_{half}_up.weight": ((WIDTH, LOWRANK), MATRIX),
-            p + f"hc_{half}_inject.weight": ((STREAMS, WIDTH), MATRIX),
-        }
+        out |= _hyper_connection_tensors(p + f"hc_{half}_", fused, inject=True)
     return out | {
         p + "attn_q.weight": ((2 * QUERY_ROWS, HIDDEN), MATRIX),
         p + "attn_k.weight": ((KV_ROWS, HIDDEN), MATRIX),
@@ -343,13 +368,14 @@ def _qsa_layer(p: str, experts: int) -> dict[str, tuple[tuple[int, ...], str]]:
     }
 
 
-def expected_mtp_tensors(experts: int = EXPERTS) -> dict[str, tuple[tuple[int, ...], str]]:
+def expected_mtp_tensors(experts: int = EXPERTS, fused: bool = False
+                         ) -> dict[str, tuple[tuple[int, ...], str]]:
     """Row-major shape and kind of every tensor of an MTP GGUF: block 48's layer, the fused input
     projection `eh_proj` = [fc_embedding | fc_hidden] (embedding columns first), the two input
     norms and the block's own final mixer (`hc_head_*`)."""
 
     p = f"blk.{MTP_BLOCK}."
-    return _qsa_layer(p, experts) | {
+    return _qsa_layer(p, experts, fused) | {
         p + "nextn.eh_proj.weight": ((HIDDEN, 2 * HIDDEN), MATRIX),
         p + "nextn.enorm.weight": ((HIDDEN,), "direct"),
         p + "nextn.hnorm.weight": ((WIDTH,), "direct"),
@@ -368,8 +394,10 @@ def _stored(info, kind: str) -> bool:
 def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None = None) -> None:
     """Refuse any GGUF that is not an implemented qwen4exp text model this config describes."""
 
-    apply_profile(profile_for(gguf))
-    for key, expected in expected_header().items():
+    profile = profile_for(gguf)
+    apply_profile(profile)
+    mtp_embedded = gguf.kv.get("qwen4exp.nextn_predict_layers") == 1
+    for key, expected in expected_header(mtp=mtp_embedded).items():
         if gguf.kv.get(key) != expected:
             raise ValueError(f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected!r}")
     if gguf.kv.get("qwen4exp.expert_count") != config["num_experts"]:
@@ -389,8 +417,11 @@ def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None
     for layer, kind in zip(indices, config["layer_types"], strict=True):
         if (kind == "full_attention") != full_attention(layer):
             raise ValueError("the qwen4exp GGUF recipe needs QSA on every fourth block")
-    expected = expected_tensors((1,), config["num_experts"])
-    model = {name for name in gguf.tensors if name != NGRAM_TENSOR}
+    expected = expected_tensors((1,), config["num_experts"], fused=profile.fused_banks)
+    # A full release embeds the MTP block in the same shard; its tensors are checked here too.
+    mtp = (expected_mtp_tensors(config["num_experts"], fused=profile.fused_banks)
+           if mtp_embedded else {})
+    model = {name for name in gguf.tensors if name != NGRAM_TENSOR and name not in mtp}
     if model != set(expected):
         missing = sorted(set(expected) - model)[:5]
         extra = sorted(model - set(expected))[:5]
@@ -399,6 +430,12 @@ def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None
         info = gguf.tensors[name]
         if info.shape != shape or not _stored(info, kind):
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
+    for name, (shape, kind) in mtp.items():
+        info = gguf.tensors.get(name)
+        if info is None or info.shape != shape or not _stored(info, kind):
+            raise ValueError(f"{gguf.path}: {name} is "
+                             f"{info.type_name if info else 'absent'}"
+                             f" {info.shape if info else ()}")
     end = max(info.offset + info.nbytes for info in gguf.tensors.values())
     if gguf.data_bytes_available < end:
         raise ValueError(f"{gguf.path}: the data section is truncated")
@@ -408,7 +445,8 @@ def validate_mtp(gguf: GGUFFile, experts: int) -> None:
     """Refuse any GGUF that is not an implemented qwen4exp MTP block of `experts` experts sharing
     the target's embedding and head."""
 
-    apply_profile(profile_for(gguf))
+    profile = profile_for(gguf)
+    apply_profile(profile)
     for key, expected in mtp_header().items():
         if gguf.kv.get(key) != expected:
             raise ValueError(f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected!r}")
@@ -417,7 +455,7 @@ def validate_mtp(gguf: GGUFFile, experts: int) -> None:
             f"{gguf.path}: {gguf.kv.get('qwen4exp.expert_count')} experts in the MTP block, the "
             f"mtp component {experts}"
         )
-    expected = expected_mtp_tensors(experts)
+    expected = expected_mtp_tensors(experts, fused=profile.fused_banks)
     if set(gguf.tensors) != set(expected):
         missing = sorted(set(expected) - set(gguf.tensors))[:5]
         extra = sorted(set(gguf.tensors) - set(expected))[:5]
@@ -699,30 +737,36 @@ def text_sources(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | 
                 qkv, z_source, z_base = g + "attn_qkv.weight", g + "attn_gate.weight", 0
             matrix(n + "query", qkv, (GDN_KEY_DIM, HIDDEN))
             matrix(n + "key", qkv, (GDN_KEY_DIM, HIDDEN), rows(GDN_KEY_DIM))
-            matrix(n + "value", qkv, (GDN_VALUE_DIM, HIDDEN), untiled_rows(2 * GDN_KEY_DIM))
-            matrix(n + "z", z_source, (GDN_VALUE_DIM, HIDDEN), untiled_rows(z_base))
+            matrix(n + "value", qkv, (GDN_VALUE_DIM, HIDDEN),
+                   untiled_rows(2 * GDN_KEY_DIM, GDN_VALUE_HEADS))
+            matrix(n + "z", z_source, (GDN_VALUE_DIM, HIDDEN),
+                   untiled_rows(z_base, GDN_VALUE_HEADS))
             # Tiled input columns: the Use gathers the grouped activation (tiled_input_columns).
             matrix(n + "output", g + "ssm_out.weight", (HIDDEN, GDN_VALUE_DIM))
             fused_ba = g + "ssm_beta_alpha.weight"
             if fused_ba in gguf.tensors:
                 # One bank: the beta rows first, then the alpha rows.
-                matrix(n + "b_projection", fused_ba, (GDN_VALUE_HEADS, HIDDEN), untiled_heads(0))
+                matrix(n + "b_projection", fused_ba, (GDN_VALUE_HEADS, HIDDEN),
+                       untiled_heads(0, GDN_VALUE_HEADS))
                 matrix(n + "a_projection", fused_ba, (GDN_VALUE_HEADS, HIDDEN),
-                       untiled_heads(GDN_VALUE_HEADS))
+                       untiled_heads(GDN_VALUE_HEADS, GDN_VALUE_HEADS))
             else:
                 for role, tensor in (("a_projection", "ssm_alpha.weight"),
                                      ("b_projection", "ssm_beta.weight")):
-                    matrix(n + role, g + tensor, (GDN_VALUE_HEADS, HIDDEN), untiled_heads())
-            ssm_a = untile(_words(gguf, g + "ssm_a"), 1).astype(np.float64)
+                    matrix(n + role, g + tensor, (GDN_VALUE_HEADS, HIDDEN),
+                           untiled_heads(0, GDN_VALUE_HEADS))
+            ssm_a = untile(_words(gguf, g + "ssm_a"), 1, GDN_VALUE_HEADS).astype(np.float64)
             if not np.all(ssm_a < 0):
                 raise ValueError(f"{g}ssm_a must be strictly negative (-exp(A_log))")
             direct(n + "a_log", _direct(np.log(-ssm_a).astype(np.float32), torch.float32,
                                         g + "ssm_a"))
-            direct(n + "dt_bias", _direct(untile(_words(gguf, g + "ssm_dt.bias"), 1),
+            direct(n + "dt_bias", _direct(untile(_words(gguf, g + "ssm_dt.bias"), 1,
+                                                  GDN_VALUE_HEADS),
                                           torch.float32, g + "ssm_dt.bias"))
             taps = _words(gguf, g + "ssm_conv1d.weight")
             channels = np.concatenate([taps[: 2 * GDN_KEY_DIM],
-                                       untile(taps[2 * GDN_KEY_DIM:], GDN_HEAD_DIM)])
+                                       untile(taps[2 * GDN_KEY_DIM:], GDN_HEAD_DIM,
+                                              GDN_VALUE_HEADS)])
             direct(n + "convolution", _direct(channels.T, torch.bfloat16, g + "ssm_conv1d.weight"))
             direct(n + "norm", _norm(gguf, g + "ssm_norm.weight", False))
         _moe_sources(out, gguf, g, p + "moe/", config["num_experts"])
