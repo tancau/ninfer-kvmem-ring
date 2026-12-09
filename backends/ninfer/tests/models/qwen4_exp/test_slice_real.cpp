@@ -333,7 +333,7 @@ void qsa(Context& c, int layer, const Tensor& a, Tensor& y) {
                             c.device.stream);
     Device attn(static_cast<std::size_t>(6144) * T * 2);
     Tensor t_attn(attn.buffer.p, DType::BF16, {256, 24, T});
-    WorkspaceArena attention_ws(ops::sparse_softmax_attention_workspace_bytes(T));
+    WorkspaceArena attention_ws(ops::sparse_softmax_attention_workspace_bytes(T, 24));
     ops::sparse_softmax_attention(qo, c.positions, t_selected, t_counts, cache, 1.0f / 16.0f, attention_ws, t_attn,
                                   c.device.stream);
     Tensor flat_attn(attn.buffer.p, DType::BF16, {6144, T});

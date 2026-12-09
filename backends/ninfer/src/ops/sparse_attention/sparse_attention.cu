@@ -38,18 +38,19 @@ namespace ninfer::ops {
 namespace {
 
 constexpr int kHeadDim     = 256;
-constexpr int kQueryHeads  = 24;
 constexpr int kKvHeads     = 2;
-constexpr int kGroup       = kQueryHeads / kKvHeads; // 12
 constexpr int kTopBlocks   = 512;
 constexpr int kTile        = 32;
-constexpr int kThreads     = kGroup * 32;
 constexpr int kRowStride   = kHeadDim + 2; // BF16 elements; 129 words per row spreads the banks
 constexpr int kSplitTokens    = 8;
 constexpr int kSplitPositions = 2 * kTile;
 constexpr int kMaxPositions   = 4 * kTopBlocks + 3; // the selected blocks and the query's own
 constexpr int kSplits         = (kMaxPositions + kSplitPositions - 1) / kSplitPositions;
 constexpr int kPartialFloats  = kHeadDim + 2; // unnormalised output, running max, running sum
+// The implemented query-head counts: Flash-Next's 24 (twelve per KV head) and Qwen4-35B-A3B's 16
+// (eight per KV head).
+constexpr int kMaxQueryHeads = 24;
+constexpr int kMinQueryHeads = 16;
 
 static_assert(kPagedKVPageSize == 1 << 6 && kKvStreamPageTokens == 1 << 2);
 
@@ -208,14 +209,17 @@ __device__ __forceinline__ float2 to_float2(const __nv_bfloat162& pair) {
 __device__ __forceinline__ float2 to_float2(const __half2& pair) { return __half22float2(pair); }
 
 // Split: this CTA takes positions [64 z, 64 z + 64) of the list and leaves its partial softmax in
-// `partial`; otherwise the whole list, normalised into `out`.
-template <bool Split, KvCacheStorage Storage, int Shift>
-__global__ void __launch_bounds__(kThreads)
+// `partial`; otherwise the whole list, normalised into `out`. One CTA is one (query, KV head):
+// `QueryHeads / kKvHeads` warps, each owning one query head of that KV head.
+template <bool Split, int QueryHeads, KvCacheStorage Storage, int Shift>
+__global__ void __launch_bounds__(QueryHeads / kKvHeads * 32)
     sparse_attention_kernel(const __nv_bfloat16* __restrict__ q, const int* __restrict__ first,
                             const int* __restrict__ selected, const int* __restrict__ counts,
                             KvPlanes planes, const std::int32_t* __restrict__ block_table,
                             float scale, __nv_bfloat16* __restrict__ out,
                             float* __restrict__ partial) {
+    constexpr int kGroup   = QueryHeads / kKvHeads;
+    constexpr int kThreads = kGroup * 32;
     using Element = TileElement<Storage>;
     using Pair    = std::conditional_t<std::is_same_v<Element, __half>, __half2, __nv_bfloat162>;
     constexpr bool kQuantized = Storage != KvCacheStorage::BFloat16;
@@ -245,7 +249,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
         for (int r = 0; r < kHeadDim / 32; ++r) {
             row[r] = __bfloat162float(
-                q[(static_cast<std::int64_t>(t) * kQueryHeads + q_head) * kHeadDim + lane +
+                q[(static_cast<std::int64_t>(t) * QueryHeads + q_head) * kHeadDim + lane +
                   32 * r]);
         }
         if constexpr (kQuantized) { normalized_hadamard_d256_inplace(row, lane); }
@@ -358,7 +362,7 @@ __global__ void __launch_bounds__(kThreads)
     if constexpr (Split) {
         float* slot =
             partial +
-            ((static_cast<std::int64_t>(t) * kSplits + blockIdx.z) * kQueryHeads + q_head) *
+            ((static_cast<std::int64_t>(t) * kSplits + blockIdx.z) * QueryHeads + q_head) *
                 kPartialFloats;
 #pragma unroll
         for (int i = 0; i < 8; ++i) slot[lane * 8 + i] = acc[i];
@@ -369,7 +373,7 @@ __global__ void __launch_bounds__(kThreads)
     } else {
         const float inverse = running_sum > 0.0f ? 1.0f / running_sum : 0.0f;
         __nv_bfloat16* destination =
-            out + (static_cast<std::int64_t>(t) * kQueryHeads + q_head) * kHeadDim + lane * 8;
+            out + (static_cast<std::int64_t>(t) * QueryHeads + q_head) * kHeadDim + lane * 8;
 #pragma unroll
         for (int i = 0; i < 8; ++i) destination[i] = __float2bfloat16_rn(acc[i] * inverse);
     }
@@ -377,13 +381,14 @@ __global__ void __launch_bounds__(kThreads)
 
 // One CTA per (query, query head), one thread per output dim: the splits' partial softmaxes
 // rescaled to the common maximum. A split with no positions has a zero sum and adds nothing.
+template <int QueryHeads>
 __global__ void __launch_bounds__(kHeadDim)
     sparse_attention_merge_kernel(const float* __restrict__ partial,
                                   __nv_bfloat16* __restrict__ out) {
     const int t = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
     const float* first_split =
-        partial + (static_cast<std::int64_t>(t) * kSplits * kQueryHeads + head) * kPartialFloats;
-    constexpr std::int64_t kStride = std::int64_t(kQueryHeads) * kPartialFloats;
+        partial + (static_cast<std::int64_t>(t) * kSplits * QueryHeads + head) * kPartialFloats;
+    constexpr std::int64_t kStride = std::int64_t(QueryHeads) * kPartialFloats;
     float maximum                  = -INFINITY;
     for (int s = 0; s < kSplits; ++s) {
         const float* slot = first_split + s * kStride;
@@ -398,7 +403,7 @@ __global__ void __launch_bounds__(kHeadDim)
             value += slot[d] * weight;
         }
     }
-    out[(static_cast<std::int64_t>(t) * kQueryHeads + head) * kHeadDim + d] =
+    out[(static_cast<std::int64_t>(t) * QueryHeads + head) * kHeadDim + d] =
         __float2bfloat16_rn(sum > 0.0f ? value / sum : 0.0f);
 }
 
@@ -416,32 +421,63 @@ void require_plane(const Tensor& plane, DType dtype, std::int32_t leading,
             message);
 }
 
-template <KvCacheStorage Storage, int Shift>
+template <int QueryHeads, KvCacheStorage Storage, int Shift>
 void launch(const __nv_bfloat16* q, const int* first, const int* selected, const int* counts,
             const KvPlanes& planes, const std::int32_t* table, float scale, std::int32_t tokens,
             float* partial, __nv_bfloat16* out, cudaStream_t stream) {
+    constexpr int kThreads = QueryHeads / kKvHeads * 32;
     if (partial == nullptr) {
-        sparse_attention_kernel<false, Storage, Shift>
+        sparse_attention_kernel<false, QueryHeads, Storage, Shift>
             <<<dim3(tokens, kKvHeads), kThreads, 0, stream>>>(q, first, selected, counts, planes,
                                                               table, scale, out, nullptr);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    sparse_attention_kernel<true, Storage, Shift>
+    sparse_attention_kernel<true, QueryHeads, Storage, Shift>
         <<<dim3(tokens, kKvHeads, kSplits), kThreads, 0, stream>>>(
             q, first, selected, counts, planes, table, scale, out, partial);
     CUDA_CHECK(cudaGetLastError());
-    sparse_attention_merge_kernel<<<dim3(tokens, kQueryHeads), kHeadDim, 0, stream>>>(partial, out);
+    sparse_attention_merge_kernel<QueryHeads>
+        <<<dim3(tokens, QueryHeads), kHeadDim, 0, stream>>>(partial, out);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <int QueryHeads>
+void dispatch(KvCacheStorage storage, bool streamed, const __nv_bfloat16* q, const int* first,
+              const int* selected, const int* counts, const KvPlanes& planes,
+              const std::int32_t* table, float scale, std::int32_t tokens, float* partial,
+              __nv_bfloat16* out, cudaStream_t stream) {
+    switch (storage) {
+#define NINFER_SPARSE_ATTENTION_CASE(STORAGE)                                                      \
+    case KvCacheStorage::STORAGE:                                                                  \
+        (streamed ? launch<QueryHeads, KvCacheStorage::STORAGE, 2>                                 \
+                  : launch<QueryHeads, KvCacheStorage::STORAGE, 6>)(                               \
+            q, first, selected, counts, planes, table, scale, tokens, partial, out, stream);       \
+        return;
+        NINFER_SPARSE_ATTENTION_CASE(BFloat16)
+        NINFER_SPARSE_ATTENTION_CASE(Int8Group64)
+        NINFER_SPARSE_ATTENTION_CASE(Fp8E4M3Row256)
+        NINFER_SPARSE_ATTENTION_CASE(RotatedInt8KeyInt4ValueGroup64)
+        NINFER_SPARSE_ATTENTION_CASE(Nvfp4Group16)
+        NINFER_SPARSE_ATTENTION_CASE(Fp8KeyNvfp4Value)
+        NINFER_SPARSE_ATTENTION_CASE(RotatedLloyd4KeyInt4Value)
+        NINFER_SPARSE_ATTENTION_CASE(RotatedInt4KeyInt4ValueE8)
+        NINFER_SPARSE_ATTENTION_CASE(RotatedE8RootKeyInt4Value)
+#undef NINFER_SPARSE_ATTENTION_CASE
+    }
+    require(false, "unsupported cache storage");
 }
 
 } // namespace
 
-std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens) {
+std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens,
+                                                     std::int32_t query_heads) {
     require(tokens > 0, "tokens must be positive");
+    require(query_heads == kMinQueryHeads || query_heads == kMaxQueryHeads,
+            "query_heads must be 16 or 24");
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32,
-                       {kPartialFloats, kQueryHeads, kSplits, std::min(tokens, kSplitTokens)});
+                       {kPartialFloats, query_heads, kSplits, std::min(tokens, kSplitTokens)});
     return layout.peak_bytes(1);
 }
 
@@ -449,8 +485,11 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                               const Tensor& counts, const PagedKVLayerView& cache, float scale,
                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
     require(q.dtype == DType::BF16 && q.is_contiguous() && q.data != nullptr &&
-                q.ne[0] == kHeadDim && q.ne[1] == kQueryHeads && q.ne[2] > 0 && q.ne[3] == 1,
-            "q must be contiguous BF16 [256, 24, tokens]");
+                q.ne[0] == kHeadDim &&
+                (q.ne[1] == kMinQueryHeads || q.ne[1] == kMaxQueryHeads) && q.ne[2] > 0 &&
+                q.ne[3] == 1,
+            "q must be contiguous BF16 [256, 16 or 24, tokens]");
+    const std::int32_t heads = q.ne[1];
     const std::int32_t tokens = q.ne[2];
     require(first_position.dtype == DType::I32 && first_position.data != nullptr &&
                 first_position.numel() >= 1,
@@ -462,8 +501,8 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                 counts.ne[0] == tokens,
             "counts must be contiguous I32 [tokens]");
     require(out.dtype == DType::BF16 && out.is_contiguous() && out.data != nullptr &&
-                out.ne[0] == kHeadDim && out.ne[1] == kQueryHeads && out.ne[2] == tokens,
-            "out must be contiguous BF16 [256, 24, tokens]");
+                out.ne[0] == kHeadDim && out.ne[1] == heads && out.ne[2] == tokens,
+            "out must be contiguous BF16 [256, q heads, tokens]");
     require(cache.head_dim == kHeadDim && cache.num_kv_heads == kKvHeads &&
                 cache.block_table.dtype == DType::I32 && cache.block_table.data != nullptr,
             "cache must be a paged layer of 2 heads of 256");
@@ -500,28 +539,16 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
     float* partial_p = nullptr;
     if (tokens <= kSplitTokens) {
         Tensor partial =
-            workspace.alloc(DType::FP32, {kPartialFloats, kQueryHeads, kSplits, tokens});
+            workspace.alloc(DType::FP32, {kPartialFloats, heads, kSplits, tokens});
         partial_p = static_cast<float*>(partial.data);
     }
-    switch (cache.storage) {
-#define NINFER_SPARSE_ATTENTION_CASE(STORAGE)                                                      \
-    case KvCacheStorage::STORAGE:                                                                  \
-        (streamed ? launch<KvCacheStorage::STORAGE, 2> : launch<KvCacheStorage::STORAGE, 6>)(      \
-            q_p, first_p, select_p, counts_p, planes, table_p, scale, tokens, partial_p, out_p,    \
-            stream);                                                                               \
-        return;
-        NINFER_SPARSE_ATTENTION_CASE(BFloat16)
-        NINFER_SPARSE_ATTENTION_CASE(Int8Group64)
-        NINFER_SPARSE_ATTENTION_CASE(Fp8E4M3Row256)
-        NINFER_SPARSE_ATTENTION_CASE(RotatedInt8KeyInt4ValueGroup64)
-        NINFER_SPARSE_ATTENTION_CASE(Nvfp4Group16)
-        NINFER_SPARSE_ATTENTION_CASE(Fp8KeyNvfp4Value)
-        NINFER_SPARSE_ATTENTION_CASE(RotatedLloyd4KeyInt4Value)
-        NINFER_SPARSE_ATTENTION_CASE(RotatedInt4KeyInt4ValueE8)
-        NINFER_SPARSE_ATTENTION_CASE(RotatedE8RootKeyInt4Value)
-#undef NINFER_SPARSE_ATTENTION_CASE
+    if (heads == kMaxQueryHeads) {
+        dispatch<kMaxQueryHeads>(cache.storage, streamed, q_p, first_p, select_p, counts_p, planes,
+                                 table_p, scale, tokens, partial_p, out_p, stream);
+    } else {
+        dispatch<kMinQueryHeads>(cache.storage, streamed, q_p, first_p, select_p, counts_p, planes,
+                                 table_p, scale, tokens, partial_p, out_p, stream);
     }
-    require(false, "unsupported cache storage");
 }
 
 } // namespace ninfer::ops

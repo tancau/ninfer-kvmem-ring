@@ -158,7 +158,8 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
     }
 }
 
-int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t seed) {
+int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t seed,
+        int q_heads = kQHeads) {
     const bool quantized      = storage != KvCacheStorage::BFloat16;
     const bool rotated_values = storage == KvCacheStorage::Nvfp4Group16 ||
                                 storage == KvCacheStorage::Fp8KeyNvfp4Value;
@@ -171,7 +172,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     std::shuffle(table.begin(), table.end(), random);
     // Logical K and V, [position][head][dim], and the queries.
     std::vector<float> k(static_cast<std::size_t>(length) * kKvHeads * kDim), v(k.size()),
-        q(static_cast<std::size_t>(tokens) * kQHeads * kDim);
+        q(static_cast<std::size_t>(tokens) * q_heads * kDim);
     fill_uniform(k, seed + 1, -1.0f, 1.0f);
     fill_uniform(v, seed + 2, -2.0f, 2.0f);
     fill_uniform(q, seed + 3, -1.0f, 1.0f);
@@ -306,10 +307,10 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
         for (int i = 0; i < counts[t]; ++i)
             for (int j = 0; j < 4; ++j) positions.push_back(selected[static_cast<std::size_t>(t) * kTop + i] * 4 + j);
         for (int j = tail; j <= p; ++j) positions.push_back(j);
-        for (int h = 0; h < kQHeads; ++h) {
-            const int kv = h / 12;
+        for (int h = 0; h < q_heads; ++h) {
+            const int kv = h / (q_heads / kKvHeads);
             std::array<double, kDim> query{};
-            for (int d = 0; d < kDim; ++d) query[d] = q[(static_cast<std::size_t>(t) * kQHeads + h) * kDim + d];
+            for (int d = 0; d < kDim; ++d) query[d] = q[(static_cast<std::size_t>(t) * q_heads + h) * kDim + d];
             if (quantized) hadamard(query.data());
             std::vector<double> logits(positions.size());
             double maximum = -INFINITY;
@@ -328,7 +329,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
                 output[d] = o / sum;
             }
             if (rotated_values) hadamard(output.data());
-            for (int d = 0; d < kDim; ++d) expected[(static_cast<std::size_t>(t) * kQHeads + h) * kDim + d] = output[d];
+            for (int d = 0; d < kDim; ++d) expected[(static_cast<std::size_t>(t) * q_heads + h) * kDim + d] = output[d];
         }
     }
     GuardedDeviceBuffer d_selected(selected.size() * 4), d_counts(counts.size() * 4);
@@ -336,12 +337,12 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     d_q.copy_from_host(qb.data(), d_q.bytes());
     d_selected.copy_from_host(selected.data(), d_selected.bytes());
     d_counts.copy_from_host(counts.data(), d_counts.bytes());
-    Tensor t_q(d_q.data(), DType::BF16, {kDim, kQHeads, tokens});
-    Tensor t_out(d_out.data(), DType::BF16, {kDim, kQHeads, tokens});
+    Tensor t_q(d_q.data(), DType::BF16, {kDim, q_heads, tokens});
+    Tensor t_out(d_out.data(), DType::BF16, {kDim, q_heads, tokens});
     Tensor t_selected(d_selected.data(), DType::I32, {kTop, tokens});
     Tensor t_counts(d_counts.data(), DType::I32, {tokens});
     const Tensor t_first(d_first.data(), DType::I32, {1});
-    WorkspaceArena workspace(ops::sparse_softmax_attention_workspace_bytes(tokens));
+    WorkspaceArena workspace(ops::sparse_softmax_attention_workspace_bytes(tokens, q_heads));
     ops::sparse_softmax_attention(t_q, t_first, t_selected, t_counts, cache, scale, workspace, t_out, nullptr);
     cuda_synchronize();
     const std::string label = std::string("sparse attention ") + storage_name(storage) +
@@ -375,6 +376,10 @@ int main() {
         failures += run(storage, 9000, 1, 9104u);
         failures += run(storage, 6001, 8, 9105u); // the widest split call, every split busy
     }
+    // Qwen4-35B-A3B's 16 query heads (eight per KV head).
+    failures += run(KvCacheStorage::BFloat16, 0, 1, 9110u, 16);
+    failures += run(KvCacheStorage::BFloat16, 6001, 8, 9111u, 16);
+    failures += run(KvCacheStorage::Int8Group64, 2047, 9, 9112u, 16);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " sparse_softmax_attention\n";
     return failures == 0 ? 0 : 1;
 }
