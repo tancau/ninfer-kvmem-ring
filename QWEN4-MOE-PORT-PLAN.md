@@ -161,8 +161,8 @@ KVMem 与 DSpine。
 
 ### 阶段 C：真实转换
 
-- [ ] C1 IQ3_XXS 文本 artifact
-- [ ] C2 ngram Q8_0 artifact
+- [x] C1 IQ3_XXS 文本 artifact（15.01GB，825 objects，871.5s）
+- [x] C2 ngram Q8_0 artifact（21.76GB，1 object，238.3s）
 - [ ] C3 mmproj Vision artifact
 
 ### 阶段 D：引擎端到端
@@ -174,6 +174,8 @@ KVMem 与 DSpine。
   - [x] GDN gating / ExpertMisses / MoE 几何参数化（32 头、2048/512/top-8）
   - [x] 真实 artifact 加载并生成 16 token（RTX 3060 12GB，host 专家 + 6.7GB 缓存，
         prefill 93.9 tok/s，decode 36.8 tok/s；`--no-ngram-table`）
+  - [x] 带 ngram 表 artifact 的推理（输出连贯；prefill 18.3 tok/s，decode 12.0 tok/s，
+        表按行从磁盘读取 1264 行，35 次停顿约 3s）
 - [ ] D2 MTP 草稿
 - [ ] D3 长上下文 / 流式 KV
 - [ ] D4 Vision
