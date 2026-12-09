@@ -464,8 +464,7 @@ int test_declared_frontend_semantics() {
              {"/pre_tokenizer/pretokenizers/0/pattern/Regex", "\\w+"},
              {"/pre_tokenizer/pretokenizers/1/add_prefix_space", true},
              {"/decoder/type", "WordPiece"},
-             {"/model/dropout", 0.1},
-             {"/model/ignore_merges", true}}) {
+             {"/model/dropout", 0.1}}) {
         auto changed                                = tokenizer;
         changed[nlohmann::json::json_pointer(path)] = value;
         source.tokenizer_json                       = changed.dump();
@@ -475,6 +474,17 @@ int test_declared_frontend_semantics() {
                                            source.generation_config_json});
                   }),
                   "unsupported declared tokenizer algorithm was accepted");
+    }
+    source.tokenizer_json = tokenizer.dump();
+    // HuggingFace's ignore_merges: a pre-token that is itself a vocabulary entry bypasses merges.
+    {
+        auto whole                        = tokenizer;
+        whole["model"]["ignore_merges"]   = true;
+        source.tokenizer_json             = whole.dump();
+        const fi::Tokenizer ignoring(
+            {source.tokenizer_json, source.tokenizer_config_json, source.generation_config_json});
+        failures += check(ignoring.encode("OPend") == std::vector<int>{kStopTailToken},
+                          "ignore_merges did not take the whole pre-token");
     }
     source.tokenizer_json = tokenizer.dump();
     for (auto member : {&FrontendResources::preprocessor_config_json,

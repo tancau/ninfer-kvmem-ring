@@ -365,16 +365,22 @@ struct MoePlan {
     // Device banks or disk experts' device slots, with zeros after the down banks; host experts
     // are read across the bus.
     bool device_resident = false;
+    // The text geometry the GGUF banks belong to.
+    std::int32_t hidden = 2560, width = 640, top_k = 10;
 
     [[nodiscard]] ops::GgufMoeWeights banks() const {
-        return {gate.view(),
-                up.view(),
-                down.view(),
-                shared_gate_table.view(),
-                shared_up_table.view(),
-                shared_down_table.view(),
-                static_cast<std::int32_t>(gate.pointers.size()),
-                device_resident};
+        ops::GgufMoeWeights out{gate.view(),
+                                up.view(),
+                                down.view(),
+                                shared_gate_table.view(),
+                                shared_up_table.view(),
+                                shared_down_table.view(),
+                                static_cast<std::int32_t>(gate.pointers.size()),
+                                device_resident};
+        out.hidden = hidden;
+        out.width  = width;
+        out.top_k  = top_k;
+        return out;
     }
 };
 
@@ -1000,6 +1006,9 @@ struct Executor::Impl {
             plan.ple = std::move(ple);
         }
         const auto h    = static_cast<std::int32_t>(config.hidden_size);
+        plan.moe.hidden = h;
+        plan.moe.width  = static_cast<std::int32_t>(config.moe_intermediate_size);
+        plan.moe.top_k  = static_cast<std::int32_t>(config.num_experts_per_tok);
         plan.moe.router = direct(model, lw.moe.router, {h, static_cast<std::int32_t>(experts)});
         plan.moe.shared_gate = direct(model, lw.moe.shared_score, {h});
         if (!lw.moe.gate.empty() &&
@@ -1749,6 +1758,9 @@ struct Executor::Impl {
         }
         MissOptions miss;
         miss.token_capacity = kVectorTokens;
+        miss.hidden         = static_cast<std::int32_t>(config.hidden_size);
+        miss.width          = static_cast<std::int32_t>(config.moe_intermediate_size);
+        miss.top_k          = static_cast<std::int32_t>(config.num_experts_per_tok);
         miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
         miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;

@@ -548,9 +548,15 @@ GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
                                             const GgufMoeSide* side) {
     const std::int32_t tokens = m.ne[1];
     const Geometry g{banks.hidden, banks.width, ids.ne[0]};
-    require(shaped(m, DType::BF16, g.hidden, tokens) && g.top_k == banks.top_k &&
-                moe_experts_gguf_decode_supported(banks, tokens),
-            "decode form: m must be BF16 [hidden, 1..8] over fusable banks");
+    if (!(shaped(m, DType::BF16, g.hidden, tokens) && g.top_k == banks.top_k &&
+          moe_experts_gguf_decode_supported(banks, tokens))) {
+        throw std::invalid_argument(
+            "decode form: m " + std::to_string(m.ne[0]) + "x" + std::to_string(tokens) +
+            ", hidden " + std::to_string(g.hidden) + ", top_k " + std::to_string(g.top_k) + "/" +
+            std::to_string(banks.top_k) + ", width " + std::to_string(g.width) + ", fusable " +
+            std::to_string(fusable(banks.gate, banks.up)) + ", down_fits " +
+            std::to_string(down_fits(banks.down, g)));
+    }
     require(shaped(ids, DType::I32, g.top_k, tokens), "ids must be I32 [top-k, tokens]");
     require(shared.dtype == DType::FP32 && shared.numel() == tokens, "shared must be FP32 [tokens]");
     GgufMoeDecode out;

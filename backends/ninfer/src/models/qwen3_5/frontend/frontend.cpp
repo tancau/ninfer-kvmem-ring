@@ -1012,7 +1012,19 @@ public:
             tokenizer->decode(encoded, fi::DecodeOptions{.skip_special_tokens = false});
         const std::string presented =
             tokenizer->decode(encoded, fi::DecodeOptions{.skip_special_tokens = true});
-        if (exact != control_suffix || presented.find(kThinkClose) == std::string::npos) {
+        // A tokenizer may mark the reasoning markers special (Qwen4 does); skip_special_tokens
+        // then hides them from the presented text, which is intended. The exact round-trip still
+        // pins the control suffix, and the marker token is identified by its own bytes.
+        bool marker_special = false;
+        for (const TokenId token : encoded) {
+            if (tokenizer->is_special_token(token) &&
+                tokenizer->decode_token_bytes(token, false) == kThinkClose) {
+                marker_special = true;
+                break;
+            }
+        }
+        if (exact != control_suffix ||
+            (!marker_special && presented.find(kThinkClose) == std::string::npos)) {
             throw std::invalid_argument(std::string("Qwen tokenizer cannot present the ") +
                                         control_name);
         }

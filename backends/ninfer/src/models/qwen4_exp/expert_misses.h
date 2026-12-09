@@ -53,6 +53,10 @@ struct MissLayer {
 
 struct MissOptions {
     std::uint32_t token_capacity = 8;    // tokens of one call
+    // The text geometry: hidden width, expert width and the router's top-k.
+    std::int32_t hidden = 2560;
+    std::int32_t width  = 640;
+    std::int32_t top_k  = 10;
     double cpu_share             = 0.0;  // share of a request's missing experts the CPU computes
     // Instead of a fixed share, each request gives the CPU the experts that make its copies and
     // its CPU products end soonest, by times fitted to the earlier requests.

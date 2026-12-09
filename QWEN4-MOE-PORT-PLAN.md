@@ -167,10 +167,13 @@ KVMem 与 DSpine。
 
 ### 阶段 D：引擎端到端
 
-- [ ] D1 加载与首 token
+- [x] D1 加载与首 token
   - [x] QSA 稀疏注意力支持 16 头（GPU 测试含 16 头 BF16/INT8 用例）
   - [x] ngram 行宽 128 + Q8_0 解码（GPU 测试）
-  - [ ] 真实 artifact 加载、tokenizer、首 token
+  - [x] tokenizer 支持 `ignore_merges` 与 special think 标记
+  - [x] GDN gating / ExpertMisses / MoE 几何参数化（32 头、2048/512/top-8）
+  - [x] 真实 artifact 加载并生成 16 token（RTX 3060 12GB，host 专家 + 6.7GB 缓存，
+        prefill 93.9 tok/s，decode 36.8 tok/s；`--no-ngram-table`）
 - [ ] D2 MTP 草稿
 - [ ] D3 长上下文 / 流式 KV
 - [ ] D4 Vision

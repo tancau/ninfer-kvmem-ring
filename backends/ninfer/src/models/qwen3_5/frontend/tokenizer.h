@@ -171,8 +171,10 @@ private:
                             const nlohmann::json& model, TokenizerResources resources);
 
     bool sentencepiece_ = false;
-    // Byte-level: whether ordinary text is NFC-normalized first, and how it splits into words.
+    // Byte-level: whether ordinary text is NFC-normalized first, how it splits into words, and
+    // whether a whole pre-token that is a vocabulary entry bypasses the merges.
     bool nfc_              = true;
+    bool ignore_merges_    = false;
     ByteLevelSplit split_ = ByteLevelSplit::Qwen;
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;

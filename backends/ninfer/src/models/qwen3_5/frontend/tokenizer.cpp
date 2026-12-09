@@ -44,7 +44,8 @@ constexpr std::string_view kFlintSplitPatterns[] = {
 
 // What a byte-level tokenizer.json describes: NFC or no normalization, and its pre-tokenizer.
 struct ByteLevelPipeline {
-    bool nfc            = true;
+    bool nfc             = true;
+    bool ignore_merges   = false;
     ByteLevelSplit split = ByteLevelSplit::Qwen;
 };
 
@@ -101,7 +102,11 @@ ByteLevelPipeline validate_pipeline(const Json& root, const Json& model) {
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
         require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
-    require(model.value("ignore_merges", Json(false)) == false, "model.ignore_merges");
+    // `ignore_merges` (HuggingFace BPE): a pre-token that is itself a vocabulary entry becomes that
+    // single token, without applying merges. Qwen4's tokenizer sets it.
+    const Json ignore_merges = model.value("ignore_merges", Json(false));
+    require(ignore_merges.is_boolean(), "model.ignore_merges");
+    pipeline.ignore_merges = ignore_merges.get<bool>();
     return pipeline;
 }
 
@@ -780,7 +785,9 @@ std::array<int, 256> load_byte_token_ids(const std::unordered_map<std::string, i
 // `offset` is where `normalized` starts in the run whose token_ends and word_ends it extends.
 bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalized,
                                ByteLevelSplit split, const BpeMergeTable& merge_rules,
-                               const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
+                               const std::array<int, 256>& byte_token_ids,
+                               const std::unordered_map<std::string, int>& token_to_id,
+                               bool ignore_merges, std::size_t max_tokens,
                                std::vector<std::size_t>* token_ends = nullptr,
                                std::vector<BpeWordEnd>* word_ends   = nullptr,
                                std::size_t offset                   = 0) {
@@ -793,6 +800,28 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                                     ? flint_word_end(normalized, begin, piece_end)
                                     : qwen_word_end(normalized, begin);
         const std::string_view word(normalized.data() + begin, end - begin);
+        if (ignore_merges) {
+            // HuggingFace's ignore_merges: a pre-token that is itself a vocabulary entry becomes
+            // that token, without applying merges. The vocabulary keys are byte-level encoded.
+            static const std::array<std::string, 256> byte_encoder = build_byte_level_encoder();
+            std::string encoded_word;
+            encoded_word.reserve(word.size() * 2);
+            for (const char raw : word) {
+                encoded_word += byte_encoder[static_cast<unsigned char>(raw)];
+            }
+            const auto whole = token_to_id.find(encoded_word);
+            if (whole != token_to_id.end()) {
+                ids.push_back(whole->second);
+                if (token_ends != nullptr) { token_ends->push_back(offset + end); }
+                if (ids.size() == max_tokens) { return false; }
+                if (word_ends != nullptr) {
+                    word_ends->push_back(
+                        BpeWordEnd{.normalized_offset = offset + end, .token_frontier = ids.size()});
+                }
+                begin = end;
+                continue;
+            }
+        }
         std::vector<BpeNode> nodes(word.size());
         for (std::size_t index = 0; index < word.size(); ++index) {
             const unsigned char byte = static_cast<unsigned char>(word[index]);
@@ -1136,7 +1165,9 @@ namespace {
 bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
                           bool nfc, ByteLevelSplit split, const BpeMergeTable& merge_rules,
-                          const std::array<int, 256>& byte_token_ids, std::size_t max_tokens,
+                          const std::array<int, 256>& byte_token_ids,
+                          const std::unordered_map<std::string, int>& token_to_id,
+                          bool ignore_merges, std::size_t max_tokens,
                           OrdinaryRunCache* cache) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
@@ -1182,9 +1213,9 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         }
     }
     if (!append_normalized_bpe_ids(encoded.input_ids, std::string_view(normalized).substr(restart),
-                                   split, merge_rules, byte_token_ids, max_tokens,
-                                   ends ? &token_ends : nullptr, ends ? &word_ends : nullptr,
-                                   restart)) {
+                                   split, merge_rules, byte_token_ids, token_to_id, ignore_merges,
+                                   max_tokens, ends ? &token_ends : nullptr,
+                                   ends ? &word_ends : nullptr, restart)) {
         return false;
     }
     const std::size_t token_end = encoded.input_ids.size();
@@ -1287,6 +1318,7 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     }
     const ByteLevelPipeline pipeline = validate_pipeline(root, model);
     nfc_                             = pipeline.nfc;
+    ignore_merges_                   = pipeline.ignore_merges;
     split_                           = pipeline.split;
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
@@ -1439,7 +1471,8 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                             byte_token_ids_, options.max_tokens)
                 : append_ordinary_text(encoded, text.substr(begin, end - begin), begin, requests,
                                        nfc_, split_, bpe_merge_rules_, byte_token_ids_,
-                                       options.max_tokens, run_cache_.get());
+                                       vocab_token_to_id_, ignore_merges_, options.max_tokens,
+                                       run_cache_.get());
         boundary_cursor = request_end;
         return complete;
     };
