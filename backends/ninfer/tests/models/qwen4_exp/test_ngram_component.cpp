@@ -347,7 +347,7 @@ int writer_fixture(const std::filesystem::path& path, const std::filesystem::pat
     Tensor embedding(d_out.data(), DType::BF16, {640, static_cast<std::int32_t>(ids.size() / 4)});
     int failures = 0;
     for (int repeat = 0; repeat < 2; ++repeat) {
-        ops::ngram_embed_rows(rows, source.format, 4, embedding, nullptr);
+        ops::ngram_embed_rows(rows, source.format, kWidth, 4, embedding, nullptr);
         cuda_synchronize();
         failures += verify_exact("HF n-gram writer/reader/GPU",
                                   from_device<std::uint16_t>(d_out.data(), expected.size()), expected);

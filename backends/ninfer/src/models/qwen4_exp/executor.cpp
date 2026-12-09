@@ -1153,7 +1153,7 @@ struct Executor::Impl {
         const std::uint64_t h     = config.hidden_size;
         const std::uint64_t width = std::uint64_t(config.hc_count) * h;
         const std::uint64_t plane = std::max<std::uint64_t>(width, 6144); // widest BF16 plane rows
-        const std::uint64_t row_b = options.ngram ? ops::ngram_row_bytes(options.ngram->format) : 0;
+        const std::uint64_t row_b = options.ngram ? options.ngram->layout.row_bytes : 0;
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
             RankState rank;
@@ -2129,7 +2129,7 @@ struct Executor::Impl {
         const std::size_t heads = config.ngram_heads();
         if (table) {
             row_ids.resize(tokens.size() * heads);
-            row_b = ops::ngram_row_bytes(options.ngram->format);
+            row_b = options.ngram->layout.row_bytes;
         }
         media_runs.clear();
         mrope = false;
@@ -2236,7 +2236,7 @@ struct Executor::Impl {
     // reading, uploaded to the rank once read. The pass's first upload waits for the read between
     // a pair of stall events.
     void stage_rows(RankState& rank) {
-        const std::size_t bytes = row_ids.size() * ops::ngram_row_bytes(options.ngram->format);
+        const std::size_t bytes = row_ids.size() * options.ngram->layout.row_bytes;
         RankState& reader       = ranks[rows_rank];
         await_rows(reader);
         std::span<std::uint8_t> rows = staged_rows(reader, bytes);
@@ -2540,13 +2540,15 @@ struct Executor::Impl {
         const auto heads     = static_cast<std::int32_t>(config.ngram_heads());
         const auto h         = static_cast<std::int32_t>(config.hidden_size);
         const auto width     = static_cast<std::int32_t>(config.hc_count * config.hidden_size);
-        const auto row_b = static_cast<std::int32_t>(ops::ngram_row_bytes(options.ngram->format));
+        const auto row_b = static_cast<std::int32_t>(options.ngram->layout.row_bytes);
         const Tensor rows(columns(rank.rows, row_b * heads, part.column, 1), DType::U8,
                           {row_b, heads * t});
         Tensor stack(rank.stack + std::size_t(width) * std::size_t(part.column), DType::FP32,
                      {h, static_cast<std::int32_t>(config.hc_count), t});
         Tensor embedding(rank.a, DType::BF16, {static_cast<std::int32_t>(config.ple_embed_dim), t});
-        ops::ngram_embed_rows(rows, options.ngram->format, heads, embedding, s);
+        ops::ngram_embed_rows(rows, options.ngram->format,
+                              static_cast<std::int32_t>(config.ngram_row_width()), heads, embedding,
+                              s);
         Tensor key(rank.g, DType::BF16, {width, t});
         Tensor value(rank.b, DType::BF16, {h, t});
         project(p.key, embedding, key, ws, s);
@@ -3005,8 +3007,7 @@ struct Executor::Impl {
         std::uint64_t bytes = span_stack.bytes + span_positions.bytes + span_rope.bytes +
                               span_mixed.bytes + span_inject.bytes;
         if (table) {
-            span_row_bytes = std::size_t(config.ngram_heads()) *
-                             ops::ngram_row_bytes(options.ngram->format);
+            span_row_bytes = std::size_t(config.ngram_heads()) * options.ngram->layout.row_bytes;
             span_rows      = DeviceBuffer(std::size_t(tokens) * span_row_bytes);
             span_host_rows = std::make_unique<PinnedHostBuffer>(span_rows.bytes);
             bytes += span_rows.bytes;

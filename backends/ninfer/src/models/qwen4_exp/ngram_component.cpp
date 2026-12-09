@@ -33,10 +33,12 @@ void require_equal(const std::filesystem::path& artifact, std::uint64_t actual,
 
 ops::NgramRowFormat row_format(const std::filesystem::path& artifact, const std::string& format) {
     if (format == "gguf_iq4_nl") { return ops::NgramRowFormat::Iq4Nl; }
+    if (format == "gguf_q8_0") { return ops::NgramRowFormat::Q8_0; }
     if (format == "bf16") { return ops::NgramRowFormat::Bf16; }
     if (format == "fp8_e4m3fn_row_fp16") { return ops::NgramRowFormat::Fp8E4M3RowScale; }
     throw ArtifactError(artifact.string() + ": the n-gram table is stored as " + format +
-                        "; the runtime decodes gguf_iq4_nl, bf16 and fp8_e4m3fn_row_fp16 rows");
+                        "; the runtime decodes gguf_iq4_nl, gguf_q8_0, bf16 and "
+                        "fp8_e4m3fn_row_fp16 rows");
 }
 
 // What a `ngram` component says about its table, checked against the model's text config.
@@ -116,7 +118,8 @@ NgramTableSource stored_rows(const artifact::Reader& reader, const std::filesyst
     }
     NgramTableSource out;
     out.format                      = row_format(artifact, tensor.format);
-    out.layout.row_bytes            = ops::ngram_row_bytes(out.format);
+    out.layout.row_bytes            = ops::ngram_row_bytes(
+        out.format, static_cast<std::int32_t>(config.ngram_row_width()));
     out.layout.rows                 = d.rows;
     const std::uint64_t table_bytes = out.layout.rows * out.layout.row_bytes;
     if (tensor.shape != artifact::Shape{d.rows, d.width} || part.begin != 0 ||

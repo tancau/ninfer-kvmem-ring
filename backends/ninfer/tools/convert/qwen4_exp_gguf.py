@@ -779,14 +779,14 @@ def _group_moe(recipe, m: str, experts: int, formats: dict[str, str]) -> None:
 
 
 def configure_ngram_gguf(model, recipe, table):
-    """Bind IQ4_NL table rows and record the digest of their stored bytes."""
+    """Bind IQ4_NL or Q8_0 table rows and record the digest of their stored bytes."""
     if not isinstance(table, GGUFFile):
         raise ValueError("--source ngram must name the release's n-gram table shard (.gguf)")
     descriptor = model.components["ngram"]["config"]
-    source = ngram_source(table, descriptor["rows"])
+    source = ngram_source(table, descriptor["rows"], descriptor["row_width"])
     descriptor["format"] = source.read_encoded(0, 1).format
-    if descriptor["format"] != "gguf_iq4_nl":
-        raise ValueError("the n-gram GGUF table must contain IQ4_NL rows")
+    if descriptor["format"] not in ("gguf_iq4_nl", "gguf_q8_0"):
+        raise ValueError("the n-gram GGUF table must contain IQ4_NL or Q8_0 rows")
     size = table.info(NGRAM_TENSOR).nbytes
     print(f"hashing the n-gram table ({size / 1e9:.1f} GB)", flush=True)
     descriptor["table_sha256"] = table_digest(table)
@@ -961,11 +961,11 @@ def with_gguf_expert_count(config: dict, path) -> dict:
     return out
 
 
-def ngram_source(gguf: GGUFFile, rows_count: int) -> LogicalSource:
+def ngram_source(gguf: GGUFFile, rows_count: int, row_width: int) -> LogicalSource:
     info = gguf.info(NGRAM_TENSOR)
-    if info.shape != (rows_count, NGRAM_WIDTH) or info.type_id not in GGUF_FORMATS_BY_TYPE:
+    if info.shape != (rows_count, row_width) or info.type_id not in GGUF_FORMATS_BY_TYPE:
         raise ValueError(f"{gguf.path}: {NGRAM_TENSOR} is {info.type_name} {info.shape}")
-    return block_source(gguf, NGRAM_TENSOR, (rows_count, NGRAM_WIDTH), rows())
+    return block_source(gguf, NGRAM_TENSOR, (rows_count, row_width), rows())
 
 
 def table_digest(gguf: GGUFFile) -> str:

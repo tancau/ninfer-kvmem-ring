@@ -155,7 +155,9 @@ KVMem 与 DSpine。
 - [ ] B2 `attn_qkv_gate` 拆分（qkv 前 8192 行，z 后 4096 行）
 - [ ] B3 `ssm_beta_alpha` 拆分（beta 前 32 行，alpha 后 32 行）
 - [ ] B4 `attn_q` head 交错拆分（`attention_rows` 已具备）
-- [ ] B5 独立 ngram 表导入
+- [x] B5 独立 ngram 表导入：转换器接受 `gguf_q8_0` 表并以 descriptor 的
+      `row_width` 读取；运行时 `ngram_rows` 行宽参数化（160/128）并新增 Q8_0 解码
+      （GPU 测试 `ninfer_ngram_rows_test` PASS，含 128 宽用例）
 
 ### 阶段 C：真实转换
 

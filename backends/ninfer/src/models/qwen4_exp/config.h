@@ -67,6 +67,11 @@ struct TextConfig {
     [[nodiscard]] std::uint32_t ngram_heads() const noexcept {
         return (ngram.ngram_size - 1) * ngram.heads_per_ngram;
     }
+    // Values per stored n-gram row: one hash head's slice of the PLE embedding (160 for
+    // Flash-Next, 128 for Qwen4-35B-A3B).
+    [[nodiscard]] std::uint32_t ngram_row_width() const noexcept {
+        return ple_embed_dim / ngram_heads();
+    }
     [[nodiscard]] std::uint32_t indexer_block_budget() const noexcept {
         return indexer_budget / indexer_compress_ratio;
     }
