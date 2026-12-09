@@ -65,6 +65,11 @@ KVMem 与 DSpine。
   - `ffn_{gate,up,down}_exps.weight` 是 `[..., 256]` 的三维堆叠专家
   - ngram 表在 split 的第 2 个文件，主文件不含它
   - MTP 张量为 `blk.N.nextn.*`；最终 mixer 为 `output_hc_*`
+  - **模块级常量必须改为从 GGUF 元数据读取**：`HIDDEN`、`LAYERS`、`LOWRANK`、
+    `EXPERTS`、`WIDTH`、`SHARED_WIDTH`、`GDN_VALUE_HEADS`、`INDEXER_*` 等目前是
+    Flash-Next 的值，`configure()` 的 `_FIXED` 会拒绝 35B 文件。
+  - 好消息：`attention_rows()` 已实现 `attn_q` 的 head 交错拆分，
+    `untiled_rows(base)` 支持偏移，融合张量的拆分机制已具备。
 
 ## 决策
 
