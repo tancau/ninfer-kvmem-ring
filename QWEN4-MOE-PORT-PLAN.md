@@ -19,7 +19,8 @@ KVMem 与 DSpine。
 | PLE 几何 2560/2048 | 完成 | GPU `PASS ple_inject`（两套几何） |
 | Hyper-connection 几何 | BF16 完成 | GPU 全 BF16 用例通过（两套几何） |
 | HC Q8_0 inject/write | 完成 | 改用精确 FP32 inject 内核后，GPU 全用例通过 |
-| MoE 内核 | 未开始 | 现有内核固定 top-10 / hidden 2560 / width 640 |
+| MoE 路由 | 完成 | hidden 2048/2560、top-k 8/10；GPU `PASS moe_route` |
+| MoE 专家内核 | 未开始 | 现有内核固定 top-10 / hidden 2560 / width 640 |
 | PLE n-gram 元数据 | 未开始 | `layer_multipliers[3]`、`ngram_heads_offsets[16]`、`ngram_heads_vocab_sizes[16]` 未处理 |
 | Vision | 未验证 | 真实视觉塔 hidden 1152、27 层、输出 2048 |
 | KVMem | 阻塞 | `engine.cpp` 明确拒绝 `qwen4_exp` |
@@ -81,3 +82,4 @@ KVMem 与 DSpine。
 | 2026-12-09 | `ninfer_qwen4_exp_config_test` | PASS |
 | 2026-12-09 | GPU `ple_inject_test`（2560/2048） | PASS |
 | 2026-12-09 | GPU `hyper_connection_test`（2560/2048） | PASS（含 Q8_0） |
+| 2026-12-09 | GPU `moe_route_test`（2560/top10、2048/top8） | PASS |

@@ -18,7 +18,13 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kHidden = 2560, kTop = 10;
+// The geometries the operator implements; every use below is a run-time size.
+int kHidden = 2560, kTop = 10;
+
+void set_geometry(int hidden, int top) {
+    kHidden = hidden;
+    kTop    = top;
+}
 
 // `kExperts` experts: 512, or the 256 an expert-pruned release keeps.
 int run(int tokens, bool fp32_input, bool ties, std::uint32_t seed, int kExperts = 512) {
@@ -69,7 +75,8 @@ int run(int tokens, bool fp32_input, bool ties, std::uint32_t seed, int kExperts
     const auto ids     = from_device<int>(d_ids.data(), static_cast<std::size_t>(kTop) * tokens);
     const auto weights = from_device<float>(d_weights.data(), static_cast<std::size_t>(kTop) * tokens);
     const auto shared  = from_device<float>(d_shared.data(), tokens);
-    const std::string label = "moe_route T=" + std::to_string(tokens) +
+    const std::string label = "moe_route h" + std::to_string(kHidden) +
+                              " top" + std::to_string(kTop) + " T=" + std::to_string(tokens) +
                               (fp32_input ? " fp32" : " bf16") + (ties ? " ties" : "") +
                               " E=" + std::to_string(kExperts);
     int failures = 0;
@@ -118,15 +125,20 @@ int main() {
         return 77;
     }
     int failures = 0;
-    failures += run(1, true, false, 9200u);
-    failures += run(7, false, false, 9201u);
-    failures += run(8, true, false, 9206u);
-    failures += run(33, true, false, 9202u);
-    failures += run(64, false, false, 9207u);
-    failures += run(1024, false, true, 9208u);
-    failures += run(3, true, true, 9203u);
-    failures += run(5, true, false, 9204u, 256);
-    failures += run(2, false, true, 9205u, 256);
+    const int geometries[][3] = {{2560, 10, 512}, {2560, 10, 256}, {2048, 8, 256}};
+    for (const auto& geometry : geometries) {
+        set_geometry(geometry[0], geometry[1]);
+        const int experts = geometry[2];
+        failures += run(1, true, false, 9200u, experts);
+        failures += run(7, false, false, 9201u, experts);
+        failures += run(8, true, false, 9206u, experts);
+        failures += run(33, true, false, 9202u, experts);
+        failures += run(64, false, false, 9207u, experts);
+        failures += run(1024, false, true, 9208u, experts);
+        failures += run(3, true, true, 9203u, experts);
+        failures += run(5, true, false, 9204u, experts);
+        failures += run(2, false, true, 9205u, experts);
+    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " moe_route\n";
     return failures == 0 ? 0 : 1;
 }
