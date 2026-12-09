@@ -216,7 +216,7 @@ def test_eh_proj_splits_into_its_two_projections_between_blocks(tmp_path):
 
 def test_mtp_gguf_must_be_a_flash_next_mtp_block(tmp_path):
     path = tmp_path / "mtp.gguf"
-    header = dict(qwen4_exp_gguf.MTP_HEADER) | {"qwen4exp.expert_count": 512}
+    header = dict(qwen4_exp_gguf.mtp_header()) | {"qwen4exp.expert_count": 512}
     write_gguf(path, header | {"qwen4exp.nextn_shared_target_tensors": False}, [])
     with GGUFFile(path) as gguf, pytest.raises(ValueError, match="nextn_shared_target_tensors"):
         qwen4_exp_gguf.validate_mtp(gguf, 512)

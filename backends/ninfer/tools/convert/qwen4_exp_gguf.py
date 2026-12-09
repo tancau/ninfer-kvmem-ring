@@ -24,6 +24,7 @@ records the SHA-256 of its bytes, by which a model stored without the table name
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from math import prod
 
 import numpy as np
@@ -78,35 +79,112 @@ INDEXER_DIM = 128
 NGRAM_WIDTH = 160
 NGRAM_HEADS = 16
 NGRAM_TENSOR = "per_layer_token_embd.weight"
+HEAD_COUNT = 24
+EXPERT_USED = 10
 
-EXPECTED_HEADER = {
-    "general.architecture": "qwen4exp",
-    "qwen4exp.block_count": LAYERS,
-    "qwen4exp.embedding_length": HIDDEN,
-    "qwen4exp.attention.head_count": 24,
-    "qwen4exp.attention.head_count_kv": 2,
-    "qwen4exp.attention.key_length": HEAD_DIM,
-    "qwen4exp.attention.value_length": HEAD_DIM,
-    "qwen4exp.expert_used_count": 10,
-    "qwen4exp.expert_feed_forward_length": EXPERT_WIDTH,
-    "qwen4exp.expert_shared_feed_forward_length": SHARED_WIDTH,
-    "qwen4exp.ssm.conv_kernel": 4,
-    "qwen4exp.ssm.state_size": GDN_HEAD_DIM,
-    "qwen4exp.ssm.group_count": 16,
-    "qwen4exp.ssm.time_step_rank": GDN_VALUE_HEADS,
-    "qwen4exp.ssm.inner_size": GDN_VALUE_DIM,
-    "qwen4exp.full_attention_interval": 4,
-    "qwen4exp.hyper_connection.count": STREAMS,
-    "qwen4exp.hyper_connection.low_rank": LOWRANK,
-    "qwen4exp.attention.indexer.head_count": INDEXER_HEADS,
-    "qwen4exp.attention.indexer.key_length": INDEXER_DIM,
-    "qwen4exp.attention.indexer.top_k": 2048,
-    "qwen4exp.ple.layers": [1],
-    "qwen4exp.ple.ngram_size": 3,
-    "qwen4exp.ple.heads_per_ngram": 8,
-    "qwen4exp.ple.conv_kernel": 4,
-    "qwen4exp.embedding_length_per_layer_input": NGRAM_WIDTH,
-}
+
+@dataclass(frozen=True)
+class Profile:
+    """One implemented qwen4exp text geometry."""
+
+    name: str
+    hidden: int
+    layers: int
+    lowrank: int
+    experts: int
+    expert_width: int
+    shared_width: int
+    head_count: int
+    kv_heads: int
+    head_dim: int
+    indexer_heads: int
+    indexer_dim: int
+    ngram_width: int
+    ngram_heads: int
+    expert_used: int
+    gdn_value_heads: int
+    vocabulary: int
+
+
+FLASH_NEXT = Profile("flash-next", 2560, 48, 320, 512, 640, 640, 24, 2, 256, 4, 128, 160, 16, 10,
+                     48, 248320)
+QWEN4_MOE = Profile("qwen4-moe", 2048, 40, 256, 256, 512, 512, 16, 2, 256, 4, 128, 128, 16, 8,
+                    32, 248320)
+PROFILES = (FLASH_NEXT, QWEN4_MOE)
+
+
+def profile_for(gguf: GGUFFile) -> Profile:
+    """The implemented geometry a GGUF declares, by its hidden width and routed experts."""
+
+    hidden = gguf.kv.get("qwen4exp.embedding_length")
+    used = gguf.kv.get("qwen4exp.expert_used_count")
+    for profile in PROFILES:
+        if profile.hidden == hidden and profile.expert_used == used:
+            return profile
+    raise ValueError(f"{gguf.path}: unsupported qwen4exp geometry "
+                     f"(embedding_length {hidden!r}, expert_used_count {used!r})")
+
+
+def apply_profile(profile: Profile) -> None:
+    """Selects `profile` for the module-level geometry the converter's builders read."""
+
+    global HIDDEN, LAYERS, VOCABULARY, WIDTH, LOWRANK, EXPERTS, EXPERT_WIDTH, SHARED_WIDTH
+    global QUERY_ROWS, KV_ROWS, HEAD_DIM, HEAD_COUNT, INDEXER_HEADS, INDEXER_DIM
+    global NGRAM_WIDTH, NGRAM_HEADS, EXPERT_USED, GDN_VALUE_HEADS, GDN_VALUE_DIM, GDN_CHANNELS
+    global MTP_BLOCK
+    HIDDEN = profile.hidden
+    LAYERS = profile.layers
+    VOCABULARY = profile.vocabulary
+    WIDTH = STREAMS * HIDDEN
+    LOWRANK = profile.lowrank
+    EXPERTS = profile.experts
+    EXPERT_WIDTH = profile.expert_width
+    SHARED_WIDTH = profile.shared_width
+    QUERY_ROWS = profile.head_count * profile.head_dim
+    KV_ROWS = profile.kv_heads * profile.head_dim
+    HEAD_DIM = profile.head_dim
+    HEAD_COUNT = profile.head_count
+    INDEXER_HEADS = profile.indexer_heads
+    INDEXER_DIM = profile.indexer_dim
+    NGRAM_WIDTH = profile.ngram_width
+    NGRAM_HEADS = profile.ngram_heads
+    EXPERT_USED = profile.expert_used
+    GDN_VALUE_HEADS = profile.gdn_value_heads
+    GDN_VALUE_DIM = GDN_VALUE_HEADS * GDN_HEAD_DIM
+    GDN_CHANNELS = 2 * GDN_KEY_DIM + GDN_VALUE_DIM
+    MTP_BLOCK = LAYERS
+
+def expected_header() -> dict:
+    """The text GGUF's metadata, for the selected profile."""
+
+    return {
+        "general.architecture": "qwen4exp",
+        "qwen4exp.block_count": LAYERS,
+        "qwen4exp.embedding_length": HIDDEN,
+        "qwen4exp.attention.head_count": HEAD_COUNT,
+        "qwen4exp.attention.head_count_kv": KV_ROWS // HEAD_DIM,
+        "qwen4exp.attention.key_length": HEAD_DIM,
+        "qwen4exp.attention.value_length": HEAD_DIM,
+        "qwen4exp.expert_used_count": EXPERT_USED,
+        "qwen4exp.expert_feed_forward_length": EXPERT_WIDTH,
+        "qwen4exp.expert_shared_feed_forward_length": SHARED_WIDTH,
+        "qwen4exp.ssm.conv_kernel": 4,
+        "qwen4exp.ssm.state_size": GDN_HEAD_DIM,
+        "qwen4exp.ssm.group_count": 16,
+        "qwen4exp.ssm.time_step_rank": GDN_VALUE_HEADS,
+        "qwen4exp.ssm.inner_size": GDN_VALUE_DIM,
+        "qwen4exp.full_attention_interval": 4,
+        "qwen4exp.hyper_connection.count": STREAMS,
+        "qwen4exp.hyper_connection.low_rank": LOWRANK,
+        "qwen4exp.attention.indexer.head_count": INDEXER_HEADS,
+        "qwen4exp.attention.indexer.key_length": INDEXER_DIM,
+        "qwen4exp.attention.indexer.top_k": 2048,
+        "qwen4exp.ple.layers": [1],
+        "qwen4exp.ple.ngram_size": 3,
+        "qwen4exp.ple.heads_per_ngram": 8,
+        "qwen4exp.ple.conv_kernel": 4,
+        "qwen4exp.embedding_length_per_layer_input": NGRAM_WIDTH,
+    }
 
 # What a tensor may be stored as: a ggml block matrix or BF16 ("matrix"), or a direct vector.
 MATRIX = "matrix"
@@ -115,25 +193,28 @@ DIRECT = (TYPE_F32, TYPE_F16, TYPE_BF16)
 # The MTP block of an MTP GGUF (Unsloth's `MTP/mtp-Qwen3.8-Flash-Next-shared-*.gguf`): the trailing
 # block 48, which shares the token embedding and the head with the model it drafts for.
 MTP_BLOCK = LAYERS
-MTP_HEADER = {
-    "general.architecture": "qwen4exp",
-    "qwen4exp.block_count": LAYERS + 1,
-    "qwen4exp.nextn_predict_layers": 1,
-    "qwen4exp.nextn_shared_target_tensors": True,
-    "qwen4exp.embedding_length": HIDDEN,
-    "qwen4exp.attention.head_count": 24,
-    "qwen4exp.attention.head_count_kv": 2,
-    "qwen4exp.attention.key_length": HEAD_DIM,
-    "qwen4exp.attention.value_length": HEAD_DIM,
-    "qwen4exp.expert_used_count": 10,
-    "qwen4exp.expert_feed_forward_length": EXPERT_WIDTH,
-    "qwen4exp.expert_shared_feed_forward_length": SHARED_WIDTH,
-    "qwen4exp.hyper_connection.count": STREAMS,
-    "qwen4exp.hyper_connection.low_rank": LOWRANK,
-    "qwen4exp.attention.indexer.head_count": INDEXER_HEADS,
-    "qwen4exp.attention.indexer.key_length": INDEXER_DIM,
-    "qwen4exp.attention.indexer.top_k": 2048,
-}
+def mtp_header() -> dict:
+    """The MTP companion GGUF's metadata, for the selected profile."""
+
+    return {
+        "general.architecture": "qwen4exp",
+        "qwen4exp.block_count": LAYERS + 1,
+        "qwen4exp.nextn_predict_layers": 1,
+        "qwen4exp.nextn_shared_target_tensors": True,
+        "qwen4exp.embedding_length": HIDDEN,
+        "qwen4exp.attention.head_count": HEAD_COUNT,
+        "qwen4exp.attention.head_count_kv": KV_ROWS // HEAD_DIM,
+        "qwen4exp.attention.key_length": HEAD_DIM,
+        "qwen4exp.attention.value_length": HEAD_DIM,
+        "qwen4exp.expert_used_count": EXPERT_USED,
+        "qwen4exp.expert_feed_forward_length": EXPERT_WIDTH,
+        "qwen4exp.expert_shared_feed_forward_length": SHARED_WIDTH,
+        "qwen4exp.hyper_connection.count": STREAMS,
+        "qwen4exp.hyper_connection.low_rank": LOWRANK,
+        "qwen4exp.attention.indexer.head_count": INDEXER_HEADS,
+        "qwen4exp.attention.indexer.key_length": INDEXER_DIM,
+        "qwen4exp.attention.indexer.top_k": 2048,
+    }
 
 
 def untiled_heads(value_heads: int = GDN_VALUE_HEADS) -> RowMap:
@@ -284,9 +365,10 @@ def _stored(info, kind: str) -> bool:
 
 
 def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None = None) -> None:
-    """Refuse any GGUF that is not the Flash-Next text model this config describes."""
+    """Refuse any GGUF that is not an implemented qwen4exp text model this config describes."""
 
-    for key, expected in EXPECTED_HEADER.items():
+    apply_profile(profile_for(gguf))
+    for key, expected in expected_header().items():
         if gguf.kv.get(key) != expected:
             raise ValueError(f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected!r}")
     if gguf.kv.get("qwen4exp.expert_count") != config["num_experts"]:
@@ -301,7 +383,8 @@ def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None
             or indices != tuple(range(indices[0], indices[-1] + 1))
             or config["num_hidden_layers"] != len(indices)
             or config["ple_layers"] != [i for i, source in enumerate(indices) if source == 1]):
-        raise ValueError("the qwen4exp GGUF recipe implements slices of 48 blocks with PLE on block 1")
+        raise ValueError(
+            f"the qwen4exp GGUF recipe implements slices of {LAYERS} blocks with PLE on block 1")
     for layer, kind in zip(indices, config["layer_types"], strict=True):
         if (kind == "full_attention") != full_attention(layer):
             raise ValueError("the qwen4exp GGUF recipe needs QSA on every fourth block")
@@ -321,10 +404,11 @@ def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None
 
 
 def validate_mtp(gguf: GGUFFile, experts: int) -> None:
-    """Refuse any GGUF that is not a Flash-Next MTP block of `experts` experts sharing the target's
-    embedding and head."""
+    """Refuse any GGUF that is not an implemented qwen4exp MTP block of `experts` experts sharing
+    the target's embedding and head."""
 
-    for key, expected in MTP_HEADER.items():
+    apply_profile(profile_for(gguf))
+    for key, expected in mtp_header().items():
         if gguf.kv.get(key) != expected:
             raise ValueError(f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected!r}")
     if gguf.kv.get("qwen4exp.expert_count") != experts:
@@ -864,8 +948,12 @@ RECIPES = {
 }
 
 __all__ = [
-    "EXPECTED_HEADER",
-    "MTP_HEADER",
+    "Profile",
+    "PROFILES",
+    "profile_for",
+    "apply_profile",
+    "expected_header",
+    "mtp_header",
     "NGRAM_TENSOR",
     "RECIPES",
     "column_source",
