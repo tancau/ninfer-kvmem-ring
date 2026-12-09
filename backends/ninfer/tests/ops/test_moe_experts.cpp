@@ -20,7 +20,15 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kHidden = 2560, kWidth = 640, kExperts = 512, kTop = 10;
+// The geometries the operator implements; every use below is a run-time size.
+int kHidden = 2560, kWidth = 640, kExperts = 512, kTop = 10;
+
+void set_geometry(int hidden, int width, int top, int experts) {
+    kHidden  = hidden;
+    kWidth   = width;
+    kTop     = top;
+    kExperts = experts;
+}
 
 std::vector<std::uint16_t> encode(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
@@ -35,7 +43,8 @@ int run(int tokens, std::uint32_t seed) {
     for (int t = 0; t < tokens; ++t) {
         std::vector<int> chosen;
         while (chosen.size() < kTop) {
-            const int e = static_cast<int>(random() % 24) * 21; // a small pool, so tokens share experts
+            // A small pool, so tokens share experts.
+            const int e = static_cast<int>(random() % std::max(2, kExperts / 21)) * 21;
             if (std::find(chosen.begin(), chosen.end(), e) == chosen.end()) chosen.push_back(e);
         }
         float sum = 0;
@@ -120,11 +129,12 @@ int run(int tokens, std::uint32_t seed) {
     Tensor t_sgu(d_sgu.data(), DType::BF16, {kHidden, 2 * kWidth});
     Tensor t_sdn(d_sdn.data(), DType::BF16, {kWidth, kHidden});
     Tensor t_y(d_y.data(), DType::FP32, {kHidden, tokens});
-    WorkspaceArena workspace(ops::moe_experts_bf16_workspace_bytes(tokens));
+    WorkspaceArena workspace(ops::moe_experts_bf16_workspace_bytes(tokens, kHidden, kTop));
     ops::moe_experts_bf16(t_m, t_ids, t_w, t_shared, t_gu, t_dn, t_sgu, t_sdn, workspace, t_y, nullptr);
     cuda_synchronize();
     const auto got = from_device<float>(d_y.data(), expected.size());
-    const std::string label = "moe_experts_bf16 T=" + std::to_string(tokens);
+    const std::string label = "moe_experts_bf16 h" + std::to_string(kHidden) + " top" +
+                              std::to_string(kTop) + " T=" + std::to_string(tokens);
     int failures = verify_reduction(label, std::vector<double>(got.begin(), got.end()), expected, {2e-5, 1e-5, 1e-4});
     for (auto* buffer : {&d_m, &d_ids, &d_w, &d_shared, &d_sgu, &d_sdn, &d_y}) failures += buffer->verify_guards(label.c_str());
     return failures;
@@ -138,8 +148,12 @@ int main() {
         return 77;
     }
     int failures = 0;
-    failures += run(1, 9300u);
-    failures += run(5, 9301u);
+    const int geometries[][4] = {{2560, 640, 10, 512}, {2048, 512, 8, 256}};
+    for (const auto& geometry : geometries) {
+        set_geometry(geometry[0], geometry[1], geometry[2], geometry[3]);
+        failures += run(1, 9300u);
+        failures += run(5, 9301u);
+    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " moe_experts_bf16\n";
     return failures == 0 ? 0 : 1;
 }

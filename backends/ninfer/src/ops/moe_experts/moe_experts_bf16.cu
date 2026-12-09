@@ -17,12 +17,7 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr int kHidden  = 2560;
-constexpr int kWidth   = 640;
-constexpr int kExperts = 512;
-constexpr int kTopK    = 10;
-constexpr int kSlots   = kTopK + 1; // the shared expert is the last slot
-constexpr int kWarps   = 8;
+constexpr int kWarps = 8;
 
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
@@ -30,10 +25,11 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 
+template <int Hidden>
 __device__ __forceinline__ float dot_row(const __nv_bfloat16* __restrict__ row,
                                          const __nv_bfloat16* __restrict__ x, int lane) {
     float acc = 0.0f;
-    for (int k = 2 * lane; k < kHidden; k += 64) {
+    for (int k = 2 * lane; k < Hidden; k += 64) {
         const float2 w = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(row + k));
         const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + k));
         acc = fmaf(w.x, v.x, fmaf(w.y, v.y, acc));
@@ -41,53 +37,57 @@ __device__ __forceinline__ float dot_row(const __nv_bfloat16* __restrict__ row,
     return warp_sum(acc);
 }
 
-// grid (kWidth / kWarps, kSlots, tokens): middle[t][slot][i] = silu(gate_i . m) * (up_i . m).
+// grid (Width / kWarps, TopK + 1, tokens): middle[t][slot][i] = silu(gate_i . m) * (up_i . m).
+template <int Hidden, int Width, int TopK>
 __global__ void __launch_bounds__(kWarps * 32)
     moe_middle_kernel(const __nv_bfloat16* __restrict__ m, const int* __restrict__ ids,
                       const __nv_bfloat16* __restrict__ gate_up,
                       const __nv_bfloat16* __restrict__ shared_gate_up,
                       float* __restrict__ middle) {
+    constexpr int kSlots = TopK + 1;
     const int i    = blockIdx.x * kWarps + (threadIdx.x >> 5);
     const int slot = blockIdx.y;
     const int t    = blockIdx.z;
     const int lane = threadIdx.x & 31;
     const __nv_bfloat16* bank =
-        slot < kTopK ? gate_up + static_cast<std::int64_t>(ids[t * kTopK + slot]) * 2 * kWidth * kHidden
-                     : shared_gate_up;
-    const __nv_bfloat16* x = m + static_cast<std::int64_t>(t) * kHidden;
-    const float gate = dot_row(bank + static_cast<std::int64_t>(i) * kHidden, x, lane);
-    const float up   = dot_row(bank + static_cast<std::int64_t>(kWidth + i) * kHidden, x, lane);
+        slot < TopK ? gate_up + static_cast<std::int64_t>(ids[t * TopK + slot]) * 2 * Width * Hidden
+                    : shared_gate_up;
+    const __nv_bfloat16* x = m + static_cast<std::int64_t>(t) * Hidden;
+    const float gate = dot_row<Hidden>(bank + static_cast<std::int64_t>(i) * Hidden, x, lane);
+    const float up   = dot_row<Hidden>(bank + static_cast<std::int64_t>(Width + i) * Hidden, x, lane);
     if (lane == 0) {
-        middle[(static_cast<std::int64_t>(t) * kSlots + slot) * kWidth + i] =
+        middle[(static_cast<std::int64_t>(t) * kSlots + slot) * Width + i] =
             gate / (1.0f + __expf(-gate)) * up;
     }
 }
 
-// grid (kHidden / kWarps, tokens): y[t][d] = sum_slot scale_slot * (down_slot[d] . middle_slot).
+// grid (Hidden / kWarps, tokens): y[t][d] = sum_slot scale_slot * (down_slot[d] . middle_slot).
+template <int Hidden, int Width, int TopK>
 __global__ void __launch_bounds__(kWarps * 32)
     moe_down_kernel(const int* __restrict__ ids, const float* __restrict__ weights,
                     const float* __restrict__ shared, const __nv_bfloat16* __restrict__ down,
                     const __nv_bfloat16* __restrict__ shared_down,
                     const float* __restrict__ middle, float* __restrict__ y) {
+    constexpr int kSlots = TopK + 1;
     const int d    = blockIdx.x * kWarps + (threadIdx.x >> 5);
     const int t    = blockIdx.y;
     const int lane = threadIdx.x & 31;
     float total    = 0.0f;
     for (int slot = 0; slot < kSlots; ++slot) {
         const __nv_bfloat16* row =
-            (slot < kTopK ? down + static_cast<std::int64_t>(ids[t * kTopK + slot]) * kHidden * kWidth
-                          : shared_down) +
-            static_cast<std::int64_t>(d) * kWidth;
-        const float* h = middle + (static_cast<std::int64_t>(t) * kSlots + slot) * kWidth;
+            (slot < TopK ? down + static_cast<std::int64_t>(ids[t * TopK + slot]) * Hidden * Width
+                         : shared_down) +
+            static_cast<std::int64_t>(d) * Width;
+        const float* h = middle + (static_cast<std::int64_t>(t) * kSlots + slot) * Width;
         float acc      = 0.0f;
-        for (int k = 2 * lane; k < kWidth; k += 64) {
+        for (int k = 2 * lane; k < Width; k += 64) {
             const float2 w = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(row + k));
             acc = fmaf(w.x, h[k], fmaf(w.y, h[k + 1], acc));
         }
-        const float scale = slot < kTopK ? weights[t * kTopK + slot] : shared[t];
+        const float scale = slot < TopK ? weights[t * TopK + slot] : shared[t];
         total             = fmaf(scale, warp_sum(acc), total);
     }
-    if (lane == 0) y[static_cast<std::int64_t>(t) * kHidden + d] = total;
+    if (lane == 0) y[static_cast<std::int64_t>(t) * Hidden + d] = total;
 }
 
 void require(bool condition, const char* message) {
@@ -99,44 +99,82 @@ bool shaped(const Tensor& tensor, DType dtype, std::int32_t n0, std::int32_t n1,
            tensor.ne[0] == n0 && tensor.ne[1] == n1 && tensor.ne[2] == n2 && tensor.ne[3] == 1;
 }
 
+template <int Hidden, int Width, int TopK>
+std::size_t workspace_bytes(std::int32_t tokens) {
+    require(tokens > 0, "tokens must be positive");
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::FP32, {Width, TopK + 1, tokens});
+    return layout.peak_bytes(1);
+}
+
+template <int Hidden, int Width, int TopK>
+void experts_impl(const Tensor& m, const Tensor& ids, const Tensor& weights,
+                  const Tensor& shared, const Tensor& gate_up, const Tensor& down,
+                  const Tensor& shared_gate_up, const Tensor& shared_down,
+                  WorkspaceArena& workspace, Tensor& y, cudaStream_t stream) {
+    const std::int32_t tokens  = m.ne[1];
+    const std::int32_t experts = gate_up.ne[2];
+    require(tokens > 0 && shaped(m, DType::BF16, Hidden, tokens),
+            "m must be BF16 [hidden, tokens]");
+    require(shaped(ids, DType::I32, TopK, tokens), "ids must be I32 [top-k, tokens]");
+    require(shaped(weights, DType::FP32, TopK, tokens), "weights must be FP32 [top-k, tokens]");
+    require(shaped(shared, DType::FP32, tokens, 1), "shared must be FP32 [tokens]");
+    require(experts >= TopK && experts <= 512, "expert count must be in [top-k, 512]");
+    require(shaped(gate_up, DType::BF16, Hidden, 2 * Width, experts),
+            "gate_up must be BF16 [hidden, 2 * width, experts]");
+    require(shaped(down, DType::BF16, Width, Hidden, experts),
+            "down must be BF16 [width, hidden, experts]");
+    require(shaped(shared_gate_up, DType::BF16, Hidden, 2 * Width),
+            "shared_gate_up must be BF16 [hidden, 2 * width]");
+    require(shaped(shared_down, DType::BF16, Width, Hidden),
+            "shared_down must be BF16 [width, hidden]");
+    require(shaped(y, DType::FP32, Hidden, tokens), "y must be FP32 [hidden, tokens]");
+    auto scope    = workspace.scope();
+    Tensor middle = workspace.alloc(DType::FP32, {Width, TopK + 1, tokens});
+    moe_middle_kernel<Hidden, Width, TopK>
+        <<<dim3(Width / kWarps, TopK + 1, tokens), kWarps * 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(m.data), static_cast<const int*>(ids.data),
+            static_cast<const __nv_bfloat16*>(gate_up.data),
+            static_cast<const __nv_bfloat16*>(shared_gate_up.data),
+            static_cast<float*>(middle.data));
+    CUDA_CHECK(cudaGetLastError());
+    moe_down_kernel<Hidden, Width, TopK>
+        <<<dim3(Hidden / kWarps, tokens), kWarps * 32, 0, stream>>>(
+            static_cast<const int*>(ids.data), static_cast<const float*>(weights.data),
+            static_cast<const float*>(shared.data), static_cast<const __nv_bfloat16*>(down.data),
+            static_cast<const __nv_bfloat16*>(shared_down.data),
+            static_cast<const float*>(middle.data), static_cast<float*>(y.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
 
 std::size_t moe_experts_bf16_workspace_bytes(std::int32_t tokens) {
-    require(tokens > 0, "tokens must be positive");
-    WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::FP32, {kWidth, kSlots, tokens});
-    return layout.peak_bytes(1);
+    return moe_experts_bf16_workspace_bytes(tokens, 2560, 10);
+}
+
+std::size_t moe_experts_bf16_workspace_bytes(std::int32_t tokens, std::int32_t hidden,
+                                             std::int32_t top_k) {
+    if (hidden == 2048 && top_k == 8) { return workspace_bytes<2048, 512, 8>(tokens); }
+    if (hidden == 2560 && top_k == 10) { return workspace_bytes<2560, 640, 10>(tokens); }
+    throw std::invalid_argument("moe_experts_bf16: unsupported hidden/top-k geometry");
 }
 
 void moe_experts_bf16(const Tensor& m, const Tensor& ids, const Tensor& weights,
                       const Tensor& shared, const Tensor& gate_up, const Tensor& down,
                       const Tensor& shared_gate_up, const Tensor& shared_down,
                       WorkspaceArena& workspace, Tensor& y, cudaStream_t stream) {
-    const std::int32_t tokens = m.ne[1];
-    require(tokens > 0 && shaped(m, DType::BF16, kHidden, tokens), "m must be BF16 [2560, tokens]");
-    require(shaped(ids, DType::I32, kTopK, tokens), "ids must be I32 [10, tokens]");
-    require(shaped(weights, DType::FP32, kTopK, tokens), "weights must be FP32 [10, tokens]");
-    require(shaped(shared, DType::FP32, tokens, 1), "shared must be FP32 [tokens]");
-    require(shaped(gate_up, DType::BF16, kHidden, 2 * kWidth, kExperts),
-            "gate_up must be BF16 [2560, 1280, 512]");
-    require(shaped(down, DType::BF16, kWidth, kHidden, kExperts), "down must be BF16 [640, 2560, 512]");
-    require(shaped(shared_gate_up, DType::BF16, kHidden, 2 * kWidth),
-            "shared_gate_up must be BF16 [2560, 1280]");
-    require(shaped(shared_down, DType::BF16, kWidth, kHidden), "shared_down must be BF16 [640, 2560]");
-    require(shaped(y, DType::FP32, kHidden, tokens), "y must be FP32 [2560, tokens]");
-    auto scope    = workspace.scope();
-    Tensor middle = workspace.alloc(DType::FP32, {kWidth, kSlots, tokens});
-    moe_middle_kernel<<<dim3(kWidth / kWarps, kSlots, tokens), kWarps * 32, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(m.data), static_cast<const int*>(ids.data),
-        static_cast<const __nv_bfloat16*>(gate_up.data),
-        static_cast<const __nv_bfloat16*>(shared_gate_up.data), static_cast<float*>(middle.data));
-    CUDA_CHECK(cudaGetLastError());
-    moe_down_kernel<<<dim3(kHidden / kWarps, tokens), kWarps * 32, 0, stream>>>(
-        static_cast<const int*>(ids.data), static_cast<const float*>(weights.data),
-        static_cast<const float*>(shared.data), static_cast<const __nv_bfloat16*>(down.data),
-        static_cast<const __nv_bfloat16*>(shared_down.data), static_cast<const float*>(middle.data),
-        static_cast<float*>(y.data));
-    CUDA_CHECK(cudaGetLastError());
+    const std::int32_t hidden = m.ne[0];
+    const std::int32_t top    = ids.ne[0];
+    if (hidden == 2048 && top == 8) {
+        return experts_impl<2048, 512, 8>(m, ids, weights, shared, gate_up, down, shared_gate_up,
+                                          shared_down, workspace, y, stream);
+    }
+    if (hidden == 2560 && top == 10) {
+        return experts_impl<2560, 640, 10>(m, ids, weights, shared, gate_up, down, shared_gate_up,
+                                           shared_down, workspace, y, stream);
+    }
+    throw std::invalid_argument("moe_experts_bf16: unsupported hidden/top-k geometry");
 }
 
 } // namespace ninfer::ops

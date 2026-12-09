@@ -26,6 +26,10 @@ namespace ninfer::ops {
  * y is compared as FP32 by relative L2 and gross error.
  */
 [[nodiscard]] std::size_t moe_experts_bf16_workspace_bytes(std::int32_t tokens);
+// The hidden width and top-k select the geometry; the one-argument form is 2560/top-10.
+[[nodiscard]] std::size_t moe_experts_bf16_workspace_bytes(std::int32_t tokens,
+                                                          std::int32_t hidden,
+                                                          std::int32_t top_k);
 
 void moe_experts_bf16(const Tensor& m, const Tensor& ids, const Tensor& weights,
                       const Tensor& shared, const Tensor& gate_up, const Tensor& down,
