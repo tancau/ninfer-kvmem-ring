@@ -168,6 +168,9 @@ KVMem 与 DSpine。
 ### 阶段 D：引擎端到端
 
 - [ ] D1 加载与首 token
+  - [x] QSA 稀疏注意力支持 16 头（GPU 测试含 16 头 BF16/INT8 用例）
+  - [x] ngram 行宽 128 + Q8_0 解码（GPU 测试）
+  - [ ] 真实 artifact 加载、tokenizer、首 token
 - [ ] D2 MTP 草稿
 - [ ] D3 长上下文 / 流式 KV
 - [ ] D4 Vision
