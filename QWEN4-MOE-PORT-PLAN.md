@@ -22,7 +22,7 @@ KVMem 与 DSpine。
 | MoE 路由 | 完成 | hidden 2048/2560、top-k 8/10；GPU `PASS moe_route` |
 | MoE 专家（BF16 oracle 路径） | 完成 | hidden 2048/2560、top-k 8/10、width 512/640；GPU `PASS moe_experts_bf16` |
 | MoE 专家（GGUF 生产路径） | 完成 | hidden 2048/2560、top-k 8/10、width 512/640；GPU `moe_experts_gguf_test` PASS |
-| MoE 专家（native 生产路径） | 未开始 | 现有内核固定 top-10 / hidden 2560 / width 640 |
+| MoE 专家（native 生产路径） | 暂缓 | 现有内核固定 top-10 / hidden 2560 / width 640；首个 12 GB 里程碑用 GGUF 专家，不依赖 native |
 | PLE n-gram 元数据 | 无需改动 | checkpoint 的 `layer_multipliers[3]`、`ngram_heads_offsets[16]`、`ngram_heads_vocab_sizes[16]` 与本地推导逐值一致（可加可选校验） |
 | Vision | 未验证 | 真实视觉塔 hidden 1152、27 层、输出 2048 |
 | KVMem | 阻塞 | `engine.cpp` 明确拒绝 `qwen4_exp` |
@@ -56,6 +56,14 @@ KVMem 与 DSpine。
    KVMem 与 QSA 的整合单独立项。
 3. **DSpine**：先只做 MTP 草稿；DFlash drafter 需要单独研究。
 4. **量化**：先用 BF16 权重验证正确性，再评估 IQ4/其他量化。
+
+## 取舍
+
+- 首个 12 GB 里程碑只使用 **GGUF 专家**：它们已支持 host/disk 驻留，且 2048/top-8/512
+  已在 GPU 上通过完整测试。`moe_experts_native` 的几何耦合更深
+  （`packed_four<K>`、K/N 模板、pair 打包、workspace 同时依赖 hidden/width/top），
+  等 GGUF 端到端跑通后再做。
+- 因此下一步不再是内核，而是：模型权重 + Qwen4Moe 转换 + Engine 端到端。
 
 ## 执行顺序
 
