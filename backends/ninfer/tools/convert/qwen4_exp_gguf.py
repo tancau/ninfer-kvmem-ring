@@ -136,10 +136,10 @@ MTP_HEADER = {
 }
 
 
-def untiled_heads() -> RowMap:
+def untiled_heads(value_heads: int = GDN_VALUE_HEADS) -> RowMap:
     """Grouped value heads of a [heads, k] matrix (one row per head) stored tiled."""
 
-    permutation = tiled_to_grouped_permutation()
+    permutation = tiled_to_grouped_permutation(value_heads)
 
     def select(begin: int, end: int) -> np.ndarray:
         return permutation[np.arange(begin, end, dtype=np.int64)]

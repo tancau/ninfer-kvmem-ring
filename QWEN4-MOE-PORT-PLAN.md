@@ -135,6 +135,43 @@ KVMem 与 DSpine。
   （或给出明确的数值差异报告）。
 - 端到端：BFCL/长上下文/Vision/显存四项至少各有一份实测记录。
 
+## 开发计划（2026-12-10 起）
+
+### 阶段 A：转换器几何贯穿
+
+- [x] A1 helper 几何参数化：`ternary.tiled_to_grouped_permutation` / `untile` /
+      `untiled_rows`、`qwen4_exp_gguf.untiled_heads` 接受 value-head 计数
+      （默认 48，Flash-Next 行为不变）
+- [ ] A2 `qwen4_exp_gguf` 增加 Profile：从 GGUF 元数据选择 Flash-Next 或 Qwen4Moe
+- [ ] A3 模块常量由 Profile 驱动（`HIDDEN`、`LAYERS`、`LOWRANK`、`EXPERTS`、
+      `EXPERT_WIDTH`、`SHARED_WIDTH`、`QUERY_ROWS`、`INDEXER_*`、`NGRAM_*`、
+      `GDN_VALUE_HEADS`）
+- [ ] A4 `EXPECTED_HEADER` / `MTP_HEADER` 改为 Profile 的函数
+- [ ] A5 转换器测试同时覆盖两套几何
+
+### 阶段 B：融合张量与组件
+
+- [ ] B1 `hc_*_down_inject` 拆分（down 前 256 行，inject 后 4 行）
+- [ ] B2 `attn_qkv_gate` 拆分（qkv 前 8192 行，z 后 4096 行）
+- [ ] B3 `ssm_beta_alpha` 拆分（beta 前 32 行，alpha 后 32 行）
+- [ ] B4 `attn_q` head 交错拆分（`attention_rows` 已具备）
+- [ ] B5 独立 ngram 表导入
+
+### 阶段 C：真实转换
+
+- [ ] C1 IQ3_XXS 文本 artifact
+- [ ] C2 ngram Q8_0 artifact
+- [ ] C3 mmproj Vision artifact
+
+### 阶段 D：引擎端到端
+
+- [ ] D1 加载与首 token
+- [ ] D2 MTP 草稿
+- [ ] D3 长上下文 / 流式 KV
+- [ ] D4 Vision
+- [ ] D5 KVMem 整合决策
+- [ ] D6 DSpine drafter
+
 ## 证据记录
 
 | 日期 | 命令 | 结果 |
