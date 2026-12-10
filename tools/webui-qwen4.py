@@ -212,9 +212,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/health":
             self._send_json({"status": "ok"})
         elif path == "/tools":
-            # The UI's optional built-in tool panel. NInfer exposes no tool endpoint;
-            # answer with an empty catalogue so the panel renders empty instead of erroring.
-            self._send_json({"tools": []})
+            # The UI's optional built-in tool panel. NInfer exposes no tool endpoint; answer with
+            # an empty catalogue (a bare array: the UI maps it directly) so the panel renders
+            # empty instead of erroring.
+            self._send_json([])
         elif path == "/v1/streams/lookup":
             # The UI's optional conversation store. Answer empty; must be checked BEFORE the
             # generic /v1 proxy or the upstream 404s it.

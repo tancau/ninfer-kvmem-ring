@@ -173,9 +173,12 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
         }
         // The protocol's 'none' is an explicit disable. Other efforts retain template defaults and
-        // render as the nearest effort the template accepts.
+        // render as the nearest effort the template accepts. Templates reject the literal 'none'
+        // (their accepted sets are thinking efforts plus their own off switch), so a disable must
+        // travel as the boolean alone.
         if (!thinking) {
             context["enable_thinking"] = false;
+            context.erase("reasoning_effort");
         } else {
             const std::string requested = effort.get<std::string>();
             context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);

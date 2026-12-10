@@ -283,3 +283,26 @@ Qwen4 实例在 8082，keepalive 代理在 8081，WebUI shim 在 8080（`tools/w
 默认 max_tokens 从 32768 降到 2048，避免大输出请求 OOM 导致引擎崩溃。
 链路复活：8080 -> 8081 -> 8082，/props 显示 n_ctx=32768，max_tokens=2048；
 通过 8080 的 /v1/chat/completions 请求正常返回。
+
+## 切换生产前完整测试（2026-12-11）
+
+在独立链路 8090（WebUI shim）-> 8091（keepalive）-> 8092（Qwen4 引擎）跑了 11 项预生产测试，11/11 通过：
+默认聊天 content 干净、显式 effort 仍可开思考、SSE 流式、并发 2 路、16K/32K needle（正确召回，
+prefill 820-880 tok/s）、vision 红圈识别、404/400 错误处理、shim /tools 数组与 /props。
+
+### 发现并修复
+1. artifact tokenizer 把 think 标记（248068/248069）记成空串，模型输出/编码都看不到 `</think`。
+   修复：tokenizer 加载后运行时补回真实字节（不重建 16GB artifact）。
+2. 该模型开思考时从不输出 think 关闭（答案写在思考块内），UI 显示 Reasoning Cancelled。
+   生产默认改为 `--no-thinking`（content 干净）；客户端显式指定 reasoning_effort 仍开启思考。
+3. `reasoning_effort:"none"` 让 Qwen4 模板抛异常（模板只认 xhigh/high/low/off）。
+   修复：effort=none 时模板上下文删除 reasoning_effort，仅留 enable_thinking=false。
+   `--default-reasoning-effort none` 由此也可用。
+4. WebUI shim `/tools` 返回对象导致 UI 控制台报错，改为返回空数组。
+5. shim 默认 max_tokens 32768 会触发大输出请求 OOM（曾打挂 8082），降为 2048。
+
+### 已知代价
+- `--vision` 使权重 2.72->3.55 GiB，专家缓存 5399->3655 MiB，needle decode 约 -20%（57->47 tok/s）。
+  生产可按需选 vision 开（UI 图片）或关（更快）；两套启动脚本均已就绪。
+- 长上下文（64K+）服务化需要 `--kv-resident 512` 与更大 `--max-context`，切换时再定。
+- 测试期间生产守护脚本仍会自动抢占 8082；Qwen4 测试/生产启动请先停守护或换端口。

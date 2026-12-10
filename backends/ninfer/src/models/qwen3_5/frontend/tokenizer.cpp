@@ -31,6 +31,13 @@ namespace uni = ninfer::text::unicode_internal;
 
 constexpr std::int64_t kMaxTokenId = 1'000'000;
 
+// Qwen4's think markers are single added tokens; artifacts converted from some sources record
+// them with empty content, which hides the close marker from the output decoder.
+constexpr int kQwen4ThinkOpenToken  = 248068;
+constexpr int kQwen4ThinkCloseToken = 248069;
+constexpr std::string_view kQwen4ThinkOpen  = "\x3c\x74\x68\x69\x6e\x6b\x3e";
+constexpr std::string_view kQwen4ThinkClose = "\x3c\x2f\x74\x68\x69\x6e\x6b\x3e";
+
 constexpr std::string_view kQwenSplitPattern =
     R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
 
@@ -1332,6 +1339,19 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
                                       vocab_metadata.occupied_ids, vocab_token_to_id_);
     merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
                                vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_);
+    // Artifacts converted from some sources record Qwen4's think markers as added tokens with
+    // empty content; the output decoder then drops their bytes and never sees the close, so
+    // reasoning never closes. Restore the bytes and present them as ordinary tokens.
+    for (AddedToken& token : added_tokens_) {
+        if ((token.id != kQwen4ThinkOpenToken && token.id != kQwen4ThinkCloseToken) ||
+            !token.content.empty()) {
+            continue;
+        }
+        token.content = token.id == kQwen4ThinkOpenToken ? std::string(kQwen4ThinkOpen)
+                                                         : std::string(kQwen4ThinkClose);
+        token.special = false;
+        decoded_token_bytes_.at(static_cast<std::size_t>(token.id)) = token.content;
+    }
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) {
         const std::string& content = added_tokens_[index].content;
         if (!content.empty()) {
