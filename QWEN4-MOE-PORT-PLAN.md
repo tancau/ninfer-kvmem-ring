@@ -244,3 +244,15 @@ KVMem 与 DSpine。
 Unsloth UD-IQ4_XS 转换与校验通过（19.1GiB），但 host 专家需要 pin 17.17GB，
 12GB WDDM 下 `cudaMallocHost` OOM；IQ4 需 disk 驻留 + SSD，磁盘读会抵消内核收益，
 12GB 卡继续用 IQ3_XXS + host 专家。
+
+## 32K 长上下文（2026-12-11）
+
+32,049 token 大海捞针：正确召回 `BLUE-FALCON-7391`。
+- `--kv-resident 32768`（全驻留）：decode 28.8 tok/s，prefill 983 tok/s；
+- `--kv-resident 512`（流式池）：decode 12.3 tok/s（主机拷贝成为瓶颈）；
+- MTP 接受率 83.3%（32K），专家命中 98.6%。
+
+15K 全驻留仍有 77.5，32K 掉到 28.8：选中 block 的页在 8,000 个 block 中散开，
+分页 KV 的散读随上下文线性恶化。生产 Bonsai 60K decode 53.9，长上下文仍由生产胜出。
+下一步需要 resident KV gather：主 KV 留显存，把选中 block 用 VRAM→VRAM 内核聚到连续池，
+attention 顺序读池；这是新算子，工作量大于配置调优。
