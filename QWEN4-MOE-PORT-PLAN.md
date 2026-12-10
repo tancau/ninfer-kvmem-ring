@@ -181,13 +181,20 @@ KVMem 与 DSpine。
   - [x] MTP 解码可用：无 ngram 表时 3 轮 3 接受（100%）；带表 + `--no-cuda-graph`
         时 66.7% 接受率、2.33 tok/round
   - [ ] CUDA Graph + MTP + ngram 表组合会死锁（GPU 100% 自旋），暂用 `--no-cuda-graph`
-- [ ] D3 长上下文 / 流式 KV
+- [x] D3 长上下文 / 流式 KV
+  - [x] 16,049 token needle 测试：完整召回 `BLUE-FALCON-7391`
+  - [x] prefill 1.23k tok/s，decode 12.6 tok/s（带表、无图）
+  - [x] 32K 容量 bf16 KV 640MB；1M 上下文约 10.2GB（10 层 QSA）
 - [x] D4 Vision
   - [x] mmproj 转换与 Vision 塔加载（103 prompt token，prefill 196.8 tok/s）
   - [x] 红圆测试图正确识别（带 ngram 表/PLE；`--no-cuda-graph`）
   - [ ] CUDA Graph + Vision 组合会死锁，暂用 `--no-cuda-graph`
-- [ ] D5 KVMem 整合决策
-- [ ] D6 DSpine drafter
+- [x] D5 KVMem 整合决策
+  - 决策：Qwen4 暂不接 KVMem。自身 QSA（top-2048 blocks）+ 分页/流式 KV 已可用；
+    1M bf16 KV 约 10.2GB，12GB 卡需要时再评估 KVMem 压缩/换出。
+- [x] D6 DSpine drafter
+  - 决策：Qwen4 用自带 MTP 草稿（已验证 66.7% 接受率），DSpine 需要匹配的草稿模型，
+    暂不接入。
 
 ## 证据记录
 
