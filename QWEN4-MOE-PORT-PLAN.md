@@ -267,3 +267,11 @@ MTP 82.1%，专家命中 95.7%。生产 Bonsai 60K 为 53.9 tok/s，Qwen4 64K �
 256,049 token needle 正确召回；decode 33.5 tok/s（gather），prefill 832 tok/s，
 MTP 83.3%，专家命中 75.2%（1.7GB KV/indexer 挤压缓存）。
 生产 KVMem 256K：decode 19.2、prefill 198；Qwen4 256K 的 decode 高约 74%，prefill 高约 4 倍。
+
+## HTTP 服务（2026-12-11）
+
+`ninfer-serve` 起 Qwen4（`qwen4-35b-a3b`，32768 上下文，gather 自动，MTP window 2）：
+- 短计数请求：decode 84.4 tok/s，MTP 91.1% 接受；
+- 16K needle 请求：prompt 16,049，prefill 1323 tok/s（12.1s），decode 66.0 tok/s（85.7% 接受），
+  `BLUE-FALCON-7391` 正确。
+服务日志与启动参数：`C:\Users\Administrator\AppData\Local\Temp\opencode\qwen4-link\serve-qwen4.log`。
