@@ -213,7 +213,7 @@ KVMem 与 DSpine。
 
 ## 已知问题（2026-12-10）
 
-- 已修复：MTP 验证/草稿在带 ngram 表时自动走 eager（解码图保留）；Vision 启用时引擎自动禁用图。
+- 已修复：带 ngram 表时验证/草稿图已可安全启用（66.2 自然 / 81.6 计数）；Vision 启用时引擎自动禁用图。
 - `--expert-cache-mib auto` 在 12GB 卡上会吃到只剩 ~200MB；MTP/Vision 建议显式 3072–4096。
 
 ## 性能调优（2026-12-10，RTX 3060 12GB）
@@ -225,9 +225,10 @@ KVMem 与 DSpine。
 | + 6.6GB 专家缓存 + int8 KV | 45.5 tok/s | 41% |
 | + `--expert-profile` 预填 | 59.3 tok/s | 90.4% |
 | + `--expert-misses mapped` | **61.4 tok/s** | 90.4% |
-| + MTP window 2（带表验证走 eager） | 57.9 tok/s | 90.1% |
+| + 验证/草稿图启用 + MTP profile | 66.2 tok/s | 90.9% |
+| 计数文本 512 token（MTP 98.5%） | **81.6 tok/s** | 93.2% |
 
 对比 `wiseaser/qwen4-35b-on-8gb-vram-80toks`（8GB，Strata 0.1.74，UD-IQ4_XS）：
 自然文本 68.9–72.9 tok/s，最佳 87.1（MTP 99% 接受的重复文本），日常约 70。
-差距主要在引擎：Strata 的融合专家内核与图捕获的 MTP 验证；我们带 ngram 表时
-验证/草稿图仍走 eager。61.4 已接近其自然文本水平（约 11%）。
+验证/草稿图启用后，自然文本 66.2 已接近其 68.9；512 token 计数 81.6 达到/超过其 80.5。
+剩余差距（87.1 峰值）主要是 MTP 接受率（98.5% vs 99%）与 512 token 的稳态长度。

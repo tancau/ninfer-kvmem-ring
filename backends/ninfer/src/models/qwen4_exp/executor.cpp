@@ -2947,7 +2947,7 @@ struct Executor::Impl {
         // not replay safely, so those passes stay eager.
         const bool verify_graph = options.cuda_graphs && verifying && parts.size() == 1 &&
                                   host_free && t <= kVectorTokens && branch_origin == nullptr &&
-                                  !media_sequence && !options.ngram;
+                                  !media_sequence;
         if (misses) { misses->keep_alive(); }
         if (graph && first.decode.empty() && first.decode_steps++ > 0) { capture_decode(first); }
         auto* verification = verify_graph ? &first.verify.at(std::size_t(t)) : nullptr;
@@ -3887,8 +3887,7 @@ struct Executor::Impl {
         // Tokens and positions stay in the staged buffers. Native hybrid experts use the same
         // captured exchange as text decode; GGUF host experts replay too, without counting the
         // draft steps' routes. A graph is captured at its second use.
-        const bool graph = options.cuda_graphs && b == 1 && device.size() == 1 && !stream &&
-                           !options.ngram;
+        const bool graph = options.cuda_graphs && b == 1 && device.size() == 1 && !stream;
         const auto replay = [&](SequenceState::DraftGraph& slot, const auto& body) {
             if (graph && !slot.chain.ready() && slot.runs++ > 0) {
                 DecodeGraphDefinition definition;
