@@ -261,3 +261,9 @@ attention 顺序读池；这是新算子，工作量大于配置调优。
 
 64,049 token needle 正确召回；decode 47.4 tok/s（gather），prefill 1.01k tok/s，
 MTP 82.1%，专家命中 95.7%。生产 Bonsai 60K 为 53.9 tok/s，Qwen4 64K 约低 12%，已可用。
+
+## 256K（2026-12-11）
+
+256,049 token needle 正确召回；decode 33.5 tok/s（gather），prefill 832 tok/s，
+MTP 83.3%，专家命中 75.2%（1.7GB KV/indexer 挤压缓存）。
+生产 KVMem 256K：decode 19.2、prefill 198；Qwen4 256K 的 decode 高约 74%，prefill 高约 4 倍。
