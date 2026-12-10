@@ -163,7 +163,7 @@ KVMem 与 DSpine。
 
 - [x] C1 IQ3_XXS 文本 artifact（15.01GB，825 objects，871.5s）
 - [x] C2 ngram Q8_0 artifact（21.76GB，1 object，238.3s）
-- [ ] C3 mmproj Vision artifact
+- [x] C3 mmproj Vision artifact（并入 `full.ninfer`，BF16 塔 0.83GB）
 
 ### 阶段 D：引擎端到端
 
@@ -176,9 +176,16 @@ KVMem 与 DSpine。
         prefill 93.9 tok/s，decode 36.8 tok/s；`--no-ngram-table`）
   - [x] 带 ngram 表 artifact 的推理（输出连贯；prefill 18.3 tok/s，decode 12.0 tok/s，
         表按行从磁盘读取 1264 行，35 次停顿约 3s）
-- [ ] D2 MTP 草稿
+- [x] D2 MTP 草稿
+  - [x] 合并 shard 的 `blk.40` MTP 块转换进 `full.ninfer`
+  - [x] MTP 解码可用：无 ngram 表时 3 轮 3 接受（100%）；带表 + `--no-cuda-graph`
+        时 66.7% 接受率、2.33 tok/round
+  - [ ] CUDA Graph + MTP + ngram 表组合会死锁（GPU 100% 自旋），暂用 `--no-cuda-graph`
 - [ ] D3 长上下文 / 流式 KV
-- [ ] D4 Vision
+- [x] D4 Vision
+  - [x] mmproj 转换与 Vision 塔加载（103 prompt token，prefill 196.8 tok/s）
+  - [x] 红圆测试图正确识别（带 ngram 表/PLE；`--no-cuda-graph`）
+  - [ ] CUDA Graph + Vision 组合会死锁，暂用 `--no-cuda-graph`
 - [ ] D5 KVMem 整合决策
 - [ ] D6 DSpine drafter
 
@@ -195,3 +202,9 @@ KVMem 与 DSpine。
 | 2026-12-09 | GPU `moe_experts_bf16_test`（2560/top10、2048/top8） | PASS |
 | 2026-12-09 | GPU `moe_experts_gguf_test`（2560/top10、2048/top8） | PASS |
 | 2026-12-09 | GPU `ple_inject` / `hyper_connection` / `moe_route` 全量构建回归 | PASS |
+
+## 已知问题（2026-12-10）
+
+- CUDA Graph + MTP 验证 + ngram 表：生成阶段 GPU 100% 自旋、无输出；`--no-cuda-graph` 正常。
+- CUDA Graph + Vision：同样自旋；`--no-cuda-graph` 正常，红圆测试图可正确描述。
+- `--expert-cache-mib auto` 在 12GB 卡上会吃到只剩 ~200MB；MTP/Vision 建议显式 3072–4096。
