@@ -238,3 +238,9 @@ KVMem 与 DSpine。
 15K 上下文 + 专用 profile：77.5 tok/s（命中 99.1%）；`--kv-resident 512` 让选中 block
 经 4-token 流式池读取后升到 81.6，仍低于其 15K fill 87.1（约 6%）。indexer 基准
 （capacity 8192、1 token）仅 51µs，差距在分页 KV 的散读/流式拷贝，不在选择。
+
+## IQ4_XS 对比（2026-12-10）
+
+Unsloth UD-IQ4_XS 转换与校验通过（19.1GiB），但 host 专家需要 pin 17.17GB，
+12GB WDDM 下 `cudaMallocHost` OOM；IQ4 需 disk 驻留 + SSD，磁盘读会抵消内核收益，
+12GB 卡继续用 IQ3_XXS + host 专家。
