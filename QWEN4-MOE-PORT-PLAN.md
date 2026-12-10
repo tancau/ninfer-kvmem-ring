@@ -256,3 +256,8 @@ Unsloth UD-IQ4_XS 转换与校验通过（19.1GiB），但 host 专家需要 pin
 分页 KV 的散读随上下文线性恶化。生产 Bonsai 60K decode 53.9，长上下文仍由生产胜出。
 下一步需要 resident KV gather：主 KV 留显存，把选中 block 用 VRAM→VRAM 内核聚到连续池，
 attention 顺序读池；这是新算子，工作量大于配置调优。
+
+## 64K（2026-12-11）
+
+64,049 token needle 正确召回；decode 47.4 tok/s（gather），prefill 1.01k tok/s，
+MTP 82.1%，专家命中 95.7%。生产 Bonsai 60K 为 53.9 tok/s，Qwen4 64K 约低 12%，已可用。
