@@ -448,17 +448,24 @@ def validate_mtp(gguf: GGUFFile, experts: int) -> None:
     profile = profile_for(gguf)
     apply_profile(profile)
     for key, expected in mtp_header().items():
-        if gguf.kv.get(key) != expected:
-            raise ValueError(f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected!r}")
+        actual = gguf.kv.get(key)
+        # A release that embeds the block in its text shard need not repeat the sharing flag.
+        if key == "qwen4exp.nextn_shared_target_tensors" and actual is None:
+            continue
+        if actual != expected:
+            raise ValueError(f"{gguf.path}: {key} = {actual!r}, expected {expected!r}")
     if gguf.kv.get("qwen4exp.expert_count") != experts:
         raise ValueError(
             f"{gguf.path}: {gguf.kv.get('qwen4exp.expert_count')} experts in the MTP block, the "
             f"mtp component {experts}"
         )
     expected = expected_mtp_tensors(experts, fused=profile.fused_banks)
-    if set(gguf.tensors) != set(expected):
-        missing = sorted(set(expected) - set(gguf.tensors))[:5]
-        extra = sorted(set(gguf.tensors) - set(expected))[:5]
+    # A release may keep the block in its own shard or embed it in the text shard; in both cases
+    # the block's own tensors must be exactly the expected set.
+    actual = {name for name in gguf.tensors if name.startswith(f"blk.{MTP_BLOCK}.")}
+    if actual != set(expected):
+        missing = sorted(set(expected) - actual)[:5]
+        extra = sorted(actual - set(expected))[:5]
         raise ValueError(f"{gguf.path}: tensor set mismatch (missing {missing}, extra {extra})")
     for name, (shape, kind) in expected.items():
         info = gguf.tensors[name]

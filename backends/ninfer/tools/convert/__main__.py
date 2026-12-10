@@ -276,6 +276,10 @@ def main(argv=None):
             raise ValueError("--layers is implemented for Qwen3.8-Flash-Next")
         # Flash-Next's MTP GGUF is read block by block, as its model shard is.
         block_sources = frozenset(("ternary", "gguf", "ngram") + (("mtp",) if flash_next else ()))
+        if (flash_next and "mtp" in (args.components or "").split(",") and "mtp" not in paths
+                and "gguf" in paths):
+            # A release that embeds the MTP block in its text shard reads it from the same file.
+            paths["mtp"] = paths["gguf"]
         sources = SourceInputs(base, paths, stack, block_sources)
         if args.components is None:
             components = ("text", "ngram") if flash_next else ("text",)
