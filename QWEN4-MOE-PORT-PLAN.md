@@ -275,3 +275,11 @@ MTP 83.3%，专家命中 75.2%（1.7GB KV/indexer 挤压缓存）。
 - 16K needle 请求：prompt 16,049，prefill 1323 tok/s（12.1s），decode 66.0 tok/s（85.7% 接受），
   `BLUE-FALCON-7391` 正确。
 服务日志与启动参数：`C:\Users\Administrator\AppData\Local\Temp\opencode\qwen4-link\serve-qwen4.log`。
+
+## WebUI/keepalive 链路（2026-12-11）
+
+Qwen4 实例在 8082，keepalive 代理在 8081，WebUI shim 在 8080（`tools/webui-qwen4.py` 副本：
+--model qwen4-35b-a3b，--chat-template 指向 Qwen4 模板，且总是改写请求的 model 字段；
+默认 max_tokens 从 32768 降到 2048，避免大输出请求 OOM 导致引擎崩溃。
+链路复活：8080 -> 8081 -> 8082，/props 显示 n_ctx=32768，max_tokens=2048；
+通过 8080 的 /v1/chat/completions 请求正常返回。
