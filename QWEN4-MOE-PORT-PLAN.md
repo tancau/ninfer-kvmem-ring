@@ -229,10 +229,12 @@ KVMem 与 DSpine。
 | 计数文本 512 token（MTP 98.5%） | **81.6 tok/s** | 93.2% |
 | 计数专用 profile（MTP 98.5%） | **90.7 tok/s** | 99.1% |
 | 15K 上下文计数（专用 profile） | 77.5 tok/s | 99.1% |
+| 15K + `--kv-resident 512`（KV 流式池） | **81.6 tok/s** | 99.2% |
 
 对比 `wiseaser/qwen4-35b-on-8gb-vram-80toks`（8GB，Strata 0.1.74，UD-IQ4_XS）：
 自然文本 68.9–72.9 tok/s，最佳 87.1（MTP 99% 接受的重复文本），日常约 70。
 验证/草稿图启用后，自然文本 66.2 接近其 68.9；512 token 计数 81.6 超过其 80.5；
 计数专用 profile 下 90.7 tok/s（命中 99.1%）超过其 87.1 峰值。profile 与负载匹配是峰值关键。
-15K 上下文 + 专用 profile：77.5 tok/s（命中 99.1%），低于其 15K fill 87.1；
-差距在 QSA/indexer 长上下文路径，不在专家缓存。
+15K 上下文 + 专用 profile：77.5 tok/s（命中 99.1%）；`--kv-resident 512` 让选中 block
+经 4-token 流式池读取后升到 81.6，仍低于其 15K fill 87.1（约 6%）。indexer 基准
+（capacity 8192、1 token）仅 51µs，差距在分页 KV 的散读/流式拷贝，不在选择。
