@@ -215,3 +215,19 @@ KVMem 与 DSpine。
 
 - 已修复：MTP 验证/草稿在带 ngram 表时自动走 eager（解码图保留）；Vision 启用时引擎自动禁用图。
 - `--expert-cache-mib auto` 在 12GB 卡上会吃到只剩 ~200MB；MTP/Vision 建议显式 3072–4096。
+
+## 性能调优（2026-12-10，RTX 3060 12GB）
+
+| 配置 | decode | 专家命中 |
+|---|---|---|
+| IQ3_XXS，ngram 表在 I:（HDD/RAID） | 12.0 tok/s | 43% |
+| ngram 表移到 C:（NVMe） | 42.5 tok/s | 33% |
+| + 6.6GB 专家缓存 + int8 KV | 45.5 tok/s | 41% |
+| + `--expert-profile` 预填 | 59.3 tok/s | 90.4% |
+| + `--expert-misses mapped` | **61.4 tok/s** | 90.4% |
+| + MTP window 2（带表验证走 eager） | 57.9 tok/s | 90.1% |
+
+对比 `wiseaser/qwen4-35b-on-8gb-vram-80toks`（8GB，Strata 0.1.74，UD-IQ4_XS）：
+自然文本 68.9–72.9 tok/s，最佳 87.1（MTP 99% 接受的重复文本），日常约 70。
+差距主要在引擎：Strata 的融合专家内核与图捕获的 MTP 验证；我们带 ngram 表时
+验证/草稿图仍走 eager。61.4 已接近其自然文本水平（约 11%）。
