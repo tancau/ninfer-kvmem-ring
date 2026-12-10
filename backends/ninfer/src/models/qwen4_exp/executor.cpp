@@ -780,7 +780,13 @@ struct Executor::Impl {
         pooled_slots   = options.max_context / config.indexer_compress_ratio + 1;
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
-        if (options.kv_resident != 0) {
+        if (options.kv_gather) {
+            // The pool holds every block one call of up to stream_width queries reads; the paged
+            // KV it gathers from stays in device memory.
+            stream_width = std::max<std::uint32_t>(verify_width, 1);
+            stream_slots = static_cast<std::uint32_t>(
+                ops::kv_stream_minimum_slots(static_cast<std::int32_t>(stream_width)));
+        } else if (options.kv_resident != 0) {
             // A decode, verification or MTP call reads at most this many queries' blocks at once.
             const std::uint32_t width = std::max<std::uint32_t>(verify_width, 1);
             const std::uint32_t slots = std::max<std::uint32_t>(
@@ -1352,21 +1358,24 @@ struct Executor::Impl {
     void allocate_attention_state(LayerState& state, std::size_t rank) {
         std::uint64_t device_kv = 0, bytes = 0;
         const auto planes       = kv_planes();
+        const bool gather       = options.kv_gather;
         for (std::size_t i = 0; i < planes.size(); ++i) {
             if (planes[i].first == 0) { continue; }
             KvPlane& plane = state.kv[i];
             plane.bytes    = kv_plane_bytes(i, kPagedKVPageSize, pages);
-            if (stream_slots != 0) {
+            if (stream_slots != 0 && !gather) {
                 plane.host    = std::make_unique<PinnedHostBuffer>(plane.bytes);
                 plane.p       = plane.host->data();
-                state.pool[i] = DeviceBuffer(kv_plane_bytes(i, ops::kKvStreamPageTokens,
-                                                            stream_slots));
-                device_kv += state.pool[i].bytes;
                 memory.host_kv_bytes += plane.bytes;
             } else {
                 plane.device = DeviceBuffer(plane.bytes);
                 plane.p      = plane.device.p;
                 device_kv += plane.bytes;
+            }
+            if (stream_slots != 0) {
+                state.pool[i] = DeviceBuffer(kv_plane_bytes(i, ops::kKvStreamPageTokens,
+                                                            stream_slots));
+                device_kv += state.pool[i].bytes;
             }
         }
         if (stream_slots != 0) {
@@ -2491,6 +2500,10 @@ struct Executor::Impl {
             kv_view([&](std::size_t i) { return state.kv[i].p; }, kPagedKVPageSize, paged_count,
                     rank.block_table.p, paged_count);
         const bool streamed = state.map.table != nullptr;
+        if (streamed && options.kv_gather) {
+            // The source is the device paged KV: its block table maps a logical block's page.
+            state.map.source_table = static_cast<const std::int32_t*>(rank.block_table.p);
+        }
         const bool pooled_read = streamed && t <= static_cast<std::int32_t>(stream_width);
         const Tensor v3(v.data, DType::BF16, {d, nk, t});
         ops::kv_cache_append(ko, v3, positions, cache, s);

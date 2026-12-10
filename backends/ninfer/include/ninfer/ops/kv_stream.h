@@ -50,6 +50,8 @@ struct KvStreamMap {
     std::int32_t* copy_block = nullptr; // [slots + 8] a resolve's copies: block
     std::int32_t* copy_slot  = nullptr; // [slots + 8] and its slot
     std::int32_t* control    = nullptr; // epoch, hand, copies, overflow, then u64 counters
+    // The source's page table: a block's source page. Null means identity, as the host copy is.
+    const std::int32_t* source_table = nullptr;
     std::int32_t blocks = 0, slots = 0;
 };
 

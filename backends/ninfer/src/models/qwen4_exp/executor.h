@@ -68,6 +68,10 @@ struct ExecutorOptions {
     // what one decode or verification call reads), the ones the indexer selected most recently.
     // A prompt chunk reads one layer's KV from a staging copy on the device.
     std::uint32_t kv_resident = 0;
+    // Gather each sparse-attention layer's selected blocks from its device paged KV into the
+    // stream pool before the attention, so the attention reads them contiguously (resident
+    // gather, for long contexts). Requires the paged KV in device memory.
+    bool kv_gather = false;
     // MTP drafts per speculative round (1..15), for a model loaded with its MTP block; 0 runs
     // without speculation.
     std::uint32_t draft_tokens = 0;

@@ -5,6 +5,8 @@
 #include "core/arena.h"
 #include "core/file_read_error.h"
 #include "core/startup.h"
+
+#include <cstdlib>
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen4_exp/ngram_component.h"
@@ -269,6 +271,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // Host and disk experts trade device KV for expert slots by default.
     executor.kv_resident = options.kv_resident_positions.value_or(
         options.expert_residency == ExpertResidency::Device ? 0 : kDefaultKvResidentPositions);
+    executor.kv_gather =
+        std::getenv("NINFER_KV_GATHER") != nullptr || options.max_context > 8192;
     instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
     device.synchronize();
     program.complete();

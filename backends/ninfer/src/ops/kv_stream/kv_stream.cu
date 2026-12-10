@@ -227,6 +227,8 @@ __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Plane
         const long long b    = m.copy_block[k];
         const long long slot = m.copy_slot[k];
         const long long page = b / kBlocksPerPage;
+        const long long physical =
+            m.source_table != nullptr ? m.source_table[page] : page;
         const int within     = static_cast<int>(b % kBlocksPerPage) * kKvStreamPageTokens;
         for (int i = threadIdx.x; i < per_block; i += blockDim.x) {
             int rest = i, a = 0;
@@ -238,7 +240,7 @@ __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Plane
             const int head     = rest / plane.words;
             const int word     = rest % plane.words;
             const long long source =
-                ((page * planes.heads + head) * kHostPage + within) * plane.row_bytes;
+                ((physical * planes.heads + head) * kHostPage + within) * plane.row_bytes;
             const long long target =
                 ((slot * planes.heads + head) * kKvStreamPageTokens) * plane.row_bytes;
             reinterpret_cast<uint2*>(plane.pool + target)[word] =
