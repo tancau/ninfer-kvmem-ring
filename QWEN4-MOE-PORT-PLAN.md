@@ -180,7 +180,8 @@ KVMem 与 DSpine。
   - [x] 合并 shard 的 `blk.40` MTP 块转换进 `full.ninfer`
   - [x] MTP 解码可用：无 ngram 表时 3 轮 3 接受（100%）；带表 + `--no-cuda-graph`
         时 66.7% 接受率、2.33 tok/round
-  - [ ] CUDA Graph + MTP + ngram 表组合会死锁（GPU 100% 自旋），暂用 `--no-cuda-graph`
+  - [x] CUDA Graph + MTP + ngram 表组合会死锁（GPU 100% 自旋）——已修复：带表时
+        验证/草稿图自动禁用，解码图保留
 - [x] D3 长上下文 / 流式 KV
   - [x] 16,049 token needle 测试：完整召回 `BLUE-FALCON-7391`
   - [x] prefill 1.23k tok/s，decode 12.6 tok/s（带表、无图）
@@ -188,7 +189,7 @@ KVMem 与 DSpine。
 - [x] D4 Vision
   - [x] mmproj 转换与 Vision 塔加载（103 prompt token，prefill 196.8 tok/s）
   - [x] 红圆测试图正确识别（带 ngram 表/PLE；`--no-cuda-graph`）
-  - [ ] CUDA Graph + Vision 组合会死锁，暂用 `--no-cuda-graph`
+  - [x] CUDA Graph + Vision 组合会死锁——已修复：启用 Vision 时引擎自动禁用图
 - [x] D5 KVMem 整合决策
   - 决策：Qwen4 暂不接 KVMem。自身 QSA（top-2048 blocks）+ 分页/流式 KV 已可用；
     1M bf16 KV 约 10.2GB，12GB 卡需要时再评估 KVMem 压缩/换出。
@@ -212,6 +213,5 @@ KVMem 与 DSpine。
 
 ## 已知问题（2026-12-10）
 
-- CUDA Graph + MTP 验证 + ngram 表：生成阶段 GPU 100% 自旋、无输出；`--no-cuda-graph` 正常。
-- CUDA Graph + Vision：同样自旋；`--no-cuda-graph` 正常，红圆测试图可正确描述。
+- 已修复：MTP 验证/草稿在带 ngram 表时自动走 eager（解码图保留）；Vision 启用时引擎自动禁用图。
 - `--expert-cache-mib auto` 在 12GB 卡上会吃到只剩 ~200MB；MTP/Vision 建议显式 3072–4096。

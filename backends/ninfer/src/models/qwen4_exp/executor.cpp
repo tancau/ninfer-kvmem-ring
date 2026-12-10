@@ -2938,10 +2938,16 @@ struct Executor::Impl {
         SequenceState& first = *parts.front().sequence;
         // Staged misses keep disk experts' decode and verification free of host synchronization.
         const bool host_free = !stream || misses;
-        const bool graph =
-            options.cuda_graphs && t == 1 && host_free && !verifying && branch_origin == nullptr;
+        // A sequence whose prompt held media keeps its media positions and embeddings; a captured
+        // decode graph would replay the prompt's staging, so it stays eager.
+        const bool media_sequence = !first.media_columns.empty();
+        const bool graph = options.cuda_graphs && t == 1 && host_free && !verifying &&
+                           branch_origin == nullptr && !media_sequence;
+        // A verification with the n-gram table stages rows per pass; its captured handshake does
+        // not replay safely, so those passes stay eager.
         const bool verify_graph = options.cuda_graphs && verifying && parts.size() == 1 &&
-                                  host_free && t <= kVectorTokens && branch_origin == nullptr;
+                                  host_free && t <= kVectorTokens && branch_origin == nullptr &&
+                                  !media_sequence && !options.ngram;
         if (misses) { misses->keep_alive(); }
         if (graph && first.decode.empty() && first.decode_steps++ > 0) { capture_decode(first); }
         auto* verification = verify_graph ? &first.verify.at(std::size_t(t)) : nullptr;
@@ -3881,7 +3887,8 @@ struct Executor::Impl {
         // Tokens and positions stay in the staged buffers. Native hybrid experts use the same
         // captured exchange as text decode; GGUF host experts replay too, without counting the
         // draft steps' routes. A graph is captured at its second use.
-        const bool graph = options.cuda_graphs && b == 1 && device.size() == 1 && !stream;
+        const bool graph = options.cuda_graphs && b == 1 && device.size() == 1 && !stream &&
+                           !options.ngram;
         const auto replay = [&](SequenceState::DraftGraph& slot, const auto& body) {
             if (graph && !slot.chain.ready() && slot.runs++ > 0) {
                 DecodeGraphDefinition definition;
