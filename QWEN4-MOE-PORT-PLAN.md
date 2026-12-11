@@ -390,3 +390,6 @@ Qwen4 三项全面领先，且每题更省 token。注：HumanEval 30 题为小�
 - `qwen4-production.mp4`（1920x1080/30fps/约 45s，PIL+ffmpeg 本地渲染，无音轨）
 - `cover.png`（标准基准页封面）
 - `BILIBILI.md`（标题/简介/标签/发布提示）
+
+**发布包更新（2026-12-11）**：视频升级为完整历程版（2 分 51 秒、10 章节、云希配音、
+逐句字幕），新增 16:10 封面 `cover.png` 与 B 站标准尺寸 `cover_1146x717.png`。
