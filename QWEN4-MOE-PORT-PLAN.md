@@ -381,7 +381,7 @@ Qwen4 三项全面领先，且每题更省 token。注：HumanEval 30 题为小�
 
 **Qwen4 已切换为生产**：
 - 8082 引擎：full.ninfer，host 专家 + expert-cache 7168/`--host-cache-mib 512`、
-  int8 KV、vision、MTP 2 drafts、**max-context 262144 + `--kv-resident 512`**；开思考（模板默认）。
+  int8 KV、vision、MTP 2 drafts、**max-context 131072 + `--kv-resident 512` + `--vision-max-merged 4096`**；开思考（模板默认）。
   32K 上下文在 DSH 24 轮 agent 请求中 prompt 14.6K + 输出 18.2K 即撞满被截断（context capacity），
   故生产改为 256K streaming KV（CLI 实测 256K 33.5 tok/s，32K 起自动 gather）。
 - 8081 keepalive proxy → 8082；8080 Qwen4 WebUI shim（vision=true，max_tokens 2048）。
@@ -447,3 +447,16 @@ BonsaiQualityKeep），它们不是开机触发；若也会抢卡可一并禁用
 - 该权重有时完全不输出 `</think>`，无法自动把答案从思考文本里分离；这是权重行为，
   要纯答案只能 `enable_thinking=false`。
 部署包更新为 v6（同步 shim 的请求级开关）。
+
+## P0 显存再平衡实测（2026-12-12）
+
+代码核查发现：`--expert-cache-mib 7168` 实际只分到 239 MiB。原因是 `allocate_cache()`
+最后执行，按“当时空闲 − 1536 MiB”截断；256K gather 把约 3 GiB 设备 KV 先占掉。
+另：`--kv-resident 512` 在 gather 模式下不起作用（max_context>8192 自动 gather）。
+
+改动：`--max-context 262144 → 131072`、`--vision-max-merged 4096`（原默认 16384）。
+实测启动日志：state 3389→1760 MiB，workspace 2063→1263 MiB，**expert cache 239→3003 MiB**，
+free 1.15 GiB。功能验证：计数 decode 73.1 tok/s（MTP 99.0%）；16K needle prefill
+1305 tok/s、正确召回。生产已按此配置运行（Start-Qwen4-Prod.ps1）。
+进一步可选：64K 上下文（缓存更大，但 >64K 会话截断）；并发 2（需先降上下文）；
+CUDA Graph 按请求启用（代码改动，文本请求走图、媒体请求 eager）。
