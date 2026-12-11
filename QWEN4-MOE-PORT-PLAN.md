@@ -432,3 +432,10 @@ WebUI shim 默认输出从 2048 提到 8192；部署包增加 `ReasoningFallback
 当前 Qwen4 生产由 `serve-qwen4-prod.bat` 手动启动（8082 引擎 + 8081 keepalive + 8080 WebUI）。
 仍保留的自动任务是每日 23:59 的构建/质量任务（BonsaiBuildKeep、BonsaiQualityBaseline、
 BonsaiQualityKeep），它们不是开机触发；若也会抢卡可一并禁用。
+
+**Bonsai-App 手动启停（2026-12-11）**：新增
+`I:\Bonsai-Project\Bonsai-App\Start-Qwen4-Prod.bat` 与 `Stop-Qwen4-Prod.bat`
+（调用同名 ps1）。启动：端口检查只认 127.0.0.1/0.0.0.0/::（忽略 LAN 上 192.168.2.184:8081
+的系统服务）→ 引擎（256K + kv-resident + vision + fallback）→ 8081 keepalive → 8080 WebUI →
+打开浏览器；日志与 pids 在 `Bonsai-App\logs\qwen4\`。停止按 pids + 命令行匹配，不碰 Bonsai。
+已做 Stop→Start 完整闭环验证（8080/8081/8082 均 200）。部署包同步为 v5。
