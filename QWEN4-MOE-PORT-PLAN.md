@@ -439,3 +439,11 @@ BonsaiQualityKeep），它们不是开机触发；若也会抢卡可一并禁用
 的系统服务）→ 引擎（256K + kv-resident + vision + fallback）→ 8081 keepalive → 8080 WebUI →
 打开浏览器；日志与 pids 在 `Bonsai-App\logs\qwen4\`。停止按 pids + 命令行匹配，不碰 Bonsai。
 已做 Stop→Start 完整闭环验证（8080/8081/8082 均 200）。部署包同步为 v5。
+
+**最终口径（2026-12-12）**：生产保持**开思考**。
+- WebUI（8080 shim）发送 `reasoning_content_fallback=false`：只显示一份 reasoning；
+  若模型输出 `</think>`，切分规则会把答案放到 content，否则答案留在 reasoning。
+- DSH/8081 保持服务端回填：content = reasoning，只读 content 的客户端也能拿到答案。
+- 该权重有时完全不输出 `</think>`，无法自动把答案从思考文本里分离；这是权重行为，
+  要纯答案只能 `enable_thinking=false`。
+部署包更新为 v6（同步 shim 的请求级开关）。
