@@ -339,3 +339,10 @@ MMLU 式两题、可执行验证的斐波那契代码、vision 红圈。
 `content` 为空”的模型行为，换取难度题组 11/11（含 GSM8K 多步算术）。
 启动脚本 `serve-qwen4.bat`（8082）/`serve-qwen4-vision.bat`（8092）已去掉 `--no-thinking`，
 保留 MTP。客户端需读取 `reasoning_content`；WebUI 的 Reasoning 折叠块会显示推理与答案。
+
+### 最终配置质量复测（2026-12-11）
+
+Qwen4 按最终生产配置（开思考、vision、MTP）单独跑同一套难度题组，按 reasoning 尾部判分：
+**11/11**（GSM8K 46、折扣 54、数列 42、鸽笼 4、骰子 5/36、strawberry 3、9.9、MMLU B/A、
+vision 红圈 2.5s）。所有回答 content 为空、答案在 `reasoning_content` 末尾——与“默认开思考”的
+决定一致。对照：Qwen4 关思考时 10/11（GSM8K 34）；Bonsai 开思考 11/11。
