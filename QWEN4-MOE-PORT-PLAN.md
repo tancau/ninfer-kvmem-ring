@@ -332,3 +332,10 @@ MMLU 式两题、可执行验证的斐波那契代码、vision 红圈。
   所以服务默认只能关思考 —— 这是 Qwen4 当前的能力/形式权衡，不是移植缺陷。
 - 判卷脚本经验：max_tokens 太小会把思考型模型的答案切在思考里（Bonsai 曾因此假性失败），
   质量题统一 512 后公平。
+
+## 生产默认：开思考（2026-12-11 定稿）
+
+用户选择 Qwen4 生产默认开思考（模板默认 effort=high），接受“答案在 `reasoning_content`、
+`content` 为空”的模型行为，换取难度题组 11/11（含 GSM8K 多步算术）。
+启动脚本 `serve-qwen4.bat`（8082）/`serve-qwen4-vision.bat`（8092）已去掉 `--no-thinking`，
+保留 MTP。客户端需读取 `reasoning_content`；WebUI 的 Reasoning 折叠块会显示推理与答案。
