@@ -460,3 +460,12 @@ free 1.15 GiB。功能验证：计数 decode 73.1 tok/s（MTP 99.0%）；16K nee
 1305 tok/s、正确召回。生产已按此配置运行（Start-Qwen4-Prod.ps1）。
 进一步可选：64K 上下文（缓存更大，但 >64K 会话截断）；并发 2（需先降上下文）；
 CUDA Graph 按请求启用（代码改动，文本请求走图、媒体请求 eager）。
+
+## 后续优化：自适应 MTP 与 CUDA Graph（2026-12-12）
+
+- **MTP 自适应**：`--draft-tokens 4 --adaptive-mtp`（控制器按草稿存活选步宽 1..4）。
+  实测（8092，128K/vision 配置）：计数 73.1→83.9 tok/s（97.6%），散文 45.0 tok/s（57.9%）。
+- **CUDA Graph 按请求启用**：`qwen4_exp_core` 不再因 vision 全局禁用图；executor 本就对
+  带媒体的序列跳过图（pass() media_sequence 判断）。实测再提升：计数 88.3、散文 47.8 tok/s，
+  vision 红圈仍正确。生产复测（经 8081）：计数 84.5、散文 45.8、16K prefill 1240 且召回正确。
+- 并发保持 1（用户决定）。部署包同步为 v8（DraftTokens=4/AdaptiveMtp）。

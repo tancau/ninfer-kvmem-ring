@@ -263,8 +263,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.ngram_read      = std::move(ngram_read);
     executor.expert_cache_bytes =
         options.expert_cache_bytes.value_or(models::qwen4_exp::ExecutorOptions::kAutoExpertCache);
-    // The Vision path's staging is not CUDA-Graph-safe yet; keep it eager.
-    executor.cuda_graphs = options.use_cuda_graph && !options.enable_vision;
+    // The executor keeps media sequences eager on its own (pass() skips graphs when the
+    // sequence carries media columns), so text traffic graphs normally beside Vision.
+    executor.cuda_graphs = options.use_cuda_graph;
     executor.hybrid_experts = options.hybrid_experts;
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.kv_cache                 = options.kv_cache;

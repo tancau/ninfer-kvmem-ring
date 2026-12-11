@@ -16,7 +16,7 @@
 ## 下载
 
 - 一键部署包（自动拉源码、编译、下载模型、转换、启动）：
-  `https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v7.zip`
+  `https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v8.zip`
 - 完整代码：
   `https://github.com/tancau/ninfer-kvmem-ring/tree/qwen4-moe-tier0`
 - 本视频与封面：
@@ -89,6 +89,7 @@ Qwen4, 大模型, 本地部署, 推理优化, NInfer, RTX3060, MoE, 量化, AI, 
 - 封面用 `cover.png`；标题建议带“12GB / 35B / 单卡”等关键词；
 - 视频自带配音与字幕，无需再配；
 - 如需背景音乐，建议音量压到 -25 dB 以下，避免盖过解说。
+
 
 
 
