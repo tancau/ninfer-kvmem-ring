@@ -406,3 +406,18 @@ Qwen4 三项全面领先，且每题更省 token。注：HumanEval 30 题为小�
 下载模型（`-ModelRepo`，或 `-ModelDir` 本地）→ 建转换 venv（CPU torch + gguf）→ 转换 full/ngram →
 生成 config 并启动。支持 `-DryRun` 与分阶段跳过。已在本机 -DryRun 验证全部阶段可正确跳过/执行。
 模型 GGUF 未携带公开 HF 仓库地址，自动下载需使用者提供 `-ModelRepo` 或先 `huggingface-cli login`。
+
+## 生产修复：DSH 截断与 reasoning 回填（2026-12-11 晚）
+
+DSH 在 24 轮 agent 请求中 prompt 14,616 + 输出 18,153 = 32,769，撞上 32K 上下文被
+`context capacity` 截断。生产改为 **262144 上下文 + `--kv-resident 512`**；
+验证 64K needle：prompt 64,049 + 输出 39，finish=stop，正确召回，53.5s。
+
+同时新增 **`--reasoning-content-fallback`**：turn 结束时 content 为空且 reasoning 非空，
+把 reasoning 作为 content 发布（非流式直接回填；流式在结束时补一个完整 content delta；
+带 tool_calls 的 turn 不处理）。生产已启用，实测：
+- 默认开思考：content == reasoning（62 字符，含答案）；
+- 流式：content 累计 62 字符；
+- `enable_thinking=false`：content 正常、reasoning 为空，不受影响。
+
+WebUI shim 默认输出从 2048 提到 8192；部署包增加 `ReasoningFallback` 开关（默认开）。
