@@ -469,3 +469,11 @@ CUDA Graph 按请求启用（代码改动，文本请求走图、媒体请求 ea
   带媒体的序列跳过图（pass() media_sequence 判断）。实测再提升：计数 88.3、散文 47.8 tok/s，
   vision 红圈仍正确。生产复测（经 8081）：计数 84.5、散文 45.8、16K prefill 1240 且召回正确。
 - 并发保持 1（用户决定）。部署包同步为 v8（DraftTokens=4/AdaptiveMtp）。
+
+## 生产专家画像（2026-12-12）
+
+给生产启动脚本加 `--expert-profile-out`（每请求完成时落盘，见 finish() 的 save_expert_profile），
+用 21 个混合请求（计数/散文/代码/算术/GSM8K×10/MMLU×5/16K needle）录制
+`expert-profile-prod.bin`（38 KB），重启改用它播种。复测：计数 87.5、散文 48.2 tok/s，
+16K prefill 1298 且召回正确（此前计数画像为 84.5/45.8）。生产脚本在 prod 画像存在时优先用它。
+后续真实流量会继续更新该文件（每次启动仍保留 count15k 回退）。
