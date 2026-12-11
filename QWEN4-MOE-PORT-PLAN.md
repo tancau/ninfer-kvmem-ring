@@ -376,3 +376,17 @@ vision 红圈 2.5s）。所有回答 content 为空、答案在 `reasoning_conte
 Qwen4 三项全面领先，且每题更省 token。注：HumanEval 30 题为小样本；MMLU 0-shot 的
 判分从 reasoning 尾部取最后字母，属于偏宽松口径，但两边同规则。
 基准期间发现并修复 host cache 上限问题（见上一节）。
+
+## 生产切换与发布包（2026-12-11 定稿）
+
+**Qwen4 已切换为生产**：
+- 8082 引擎：full.ninfer，host 专家 + expert-cache 7168/`--host-cache-mib 512`、
+  int8 KV、vision、MTP 2 drafts、max-context 32768；开思考（模板默认）。
+- 8081 keepalive proxy → 8082；8080 Qwen4 WebUI shim（vision=true，max_tokens 2048）。
+- 生产守护脚本已停止（按用户要求改为手动启动）；Bonsai 不再占用 8082。
+- 已验证：8080 端到端聊天正常、/props n_ctx=32768、/v1/models 报 vision=true。
+
+**发布包**：`D:\Users\Documents\Default Project\qwen4-production\`
+- `qwen4-production.mp4`（1920x1080/30fps/约 45s，PIL+ffmpeg 本地渲染，无音轨）
+- `cover.png`（标准基准页封面）
+- `BILIBILI.md`（标题/简介/标签/发布提示）
