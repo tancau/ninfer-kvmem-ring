@@ -13,6 +13,25 @@
 - 字幕：已逐句烧录
 - 封面：`cover.png`（1920×1200，16:10）与 `cover_1146x717.png`（B站标准尺寸）
 
+## 下载
+
+- 一键部署包（18 KB，脚本 + 配置 + WebUI + keepalive + 模板，不含模型）：
+  `https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy.zip`
+- 完整代码：
+  `https://github.com/tancau/ninfer-kvmem-ring/tree/qwen4-moe-tier0`
+- 本视频与封面：
+  `https://github.com/tancau/ninfer-kvmem-ring/tree/qwen4-moe-tier0/docs/release/qwen4-production`
+
+## 一键部署包用法
+
+1. 解压，编辑 `config.ps1` 填引擎、模型、ngram 表、Python 路径；
+2. 双击 `start-qwen4.bat`；
+3. 浏览器打开 `http://localhost:8080/`，API 在 `http://127.0.0.1:8081/v1`；
+4. `stop-qwen4.bat` 停止。
+
+包内已内置 `--host-cache-mib 512`（否则约 43 个不同 prompt 后 pinned OOM），
+并默认开思考、vision、MTP。模型 artifact 需自行准备（本包不含 15GB 模型）。
+
 ## 章节（可贴到 B 站简介）
 
 00:00 开场

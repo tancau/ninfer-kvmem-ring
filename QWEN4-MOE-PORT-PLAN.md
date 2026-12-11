@@ -393,3 +393,8 @@ Qwen4 三项全面领先，且每题更省 token。注：HumanEval 30 题为小�
 
 **发布包更新（2026-12-11）**：视频升级为完整历程版（2 分 51 秒、10 章节、云希配音、
 逐句字幕），新增 16:10 封面 `cover.png` 与 B 站标准尺寸 `cover_1146x717.png`。
+
+**一键部署包（2026-12-11）**：`docs/release/qwen4-production/qwen4-oneclick-deploy.zip`（18 KB，
+不含模型）。内含 `start-qwen4.bat/.ps1`、`stop-qwen4.bat/.ps1`、`config.ps1`、`webui-qwen4.py`、
+`keepalive_proxy.py`、`chat_template.jinja`、`README.md`。一键启动 8082 引擎 + 8081 keepalive
++ 8080 WebUI，默认开思考/vision/MTP 与 `--host-cache-mib 512`。下载链接已写入视频结尾与简介。
