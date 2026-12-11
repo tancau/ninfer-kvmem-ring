@@ -136,6 +136,11 @@ class Handler(BaseHTTPRequestHandler):
                     # The server serves one model; whatever alias the UI knows, the
                     # engine must see its own id.
                     body["model"] = MODEL_ID
+                    # The llama.cpp UI renders reasoning_content itself; the server-side
+                    # reasoning->content fallback would show the same text twice. Clients that
+                    # read only content (e.g. agent software) talk to 8081 and keep it on.
+                    if "reasoning_content_fallback" not in body:
+                        body["reasoning_content_fallback"] = False
                     if "max_tokens" not in body and "max_completion_tokens" not in body:
                         n_predict = body.get("n_predict")
                         if isinstance(n_predict, bool):

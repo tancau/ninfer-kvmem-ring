@@ -1033,6 +1033,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     output.generation.chat_template_kwargs_json = template_options.kwargs_json;
     output.generation.graft                     = parse_graft_field(body);
     output.generation.thinking_budget           = parse_thinking_budget_field(body);
+    output.reasoning_content_fallback           = get_optional_bool(body, "reasoning_content_fallback");
     apply_openai_prompt_cache_policy(output.generation, cache_policy);
     // A named conversation gets a resumable prompt-end boundary. KVMem also uses
     // this owner to find exact retained histories without enabling the native cache.

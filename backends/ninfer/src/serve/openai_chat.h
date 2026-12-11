@@ -29,6 +29,8 @@ struct OpenAIChatRequest {
     // together with return_progress, on prompt-progress chunks.
     bool timings_per_token = false;
     bool return_progress   = false;
+    // Serving extension: override the server's reasoning-content fallback for this request.
+    std::optional<bool> reasoning_content_fallback;
 };
 
 OpenAIChatRequest parse_chat_completion_request(const RequestJson& body,

@@ -76,6 +76,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     prepared.monitor_update({{"native_request_id", identity.id}});
 
     if (!request.stream) {
+        const bool reasoning_fallback =
+            request.reasoning_content_fallback.value_or(options_.reasoning_content_fallback);
         GenerationOutcome outcome;
         try {
             outcome = service->run(prepared, nullptr, [&req] { return client_disconnected(req); });
@@ -100,7 +102,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             set_owned_json_content(res, make_chat_completion_response(
                                        identity, outcome,
                                        request.generation.reported_top_logprobs(),
-                                       options_.reasoning_content_fallback),
+                                       reasoning_fallback),
                                    prepared.lifetime);
         } catch (const std::exception& exception) {
             lifecycle->response_failure(make_internal_request_failure(
@@ -117,12 +119,14 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     try {
         const bool return_progress   = request.return_progress;
         const bool timings_per_token = request.timings_per_token;
+        const bool reasoning_fallback =
+            request.reasoning_content_fallback.value_or(options_.reasoning_content_fallback);
         auto stream                  = std::make_shared<HttpGenerationStream>(std::move(prepared));
         auto encoder = std::make_shared<OpenAIChatStream>(identity, request.include_usage,
                                                           timings_per_token, return_progress,
                                                           options_.usage_chunk_choice,
                                                           request.generation.reported_top_logprobs(),
-                                                          options_.reasoning_content_fallback);
+                                                          reasoning_fallback);
 
         prepare_sse_response(res);
         res.set_chunked_content_provider(

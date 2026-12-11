@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "text/unicode.h"
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <limits>
 #include <optional>
@@ -109,6 +110,16 @@ std::size_t longest_suffix_prefix(std::string_view text, std::string_view marker
 // marker. Prose that quotes the marker ("the </think> tag") goes on along the same line.
 constexpr bool is_close_separator(char byte) noexcept { return byte == '\r' || byte == '\n'; }
 
+// Qwen4's weights often write the final answer directly after the close marker with no line
+// break ("...thinking</think>answer"). A marker followed by a letter, digit or non-ASCII byte
+// (CJK, emoji) is therefore the real close; quoted markers in prose are followed by spaces or
+// punctuation and stay in reasoning.
+inline bool is_answer_start(char byte) noexcept {
+    const auto value = static_cast<unsigned char>(byte);
+    return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') ||
+           (value >= 'a' && value <= 'z') || value >= 0x80;
+}
+
 struct ReasoningCloseScan {
     std::size_t close = std::string::npos;
     std::size_t hold  = 0;
@@ -136,7 +147,9 @@ ReasoningCloseScan scan_reasoning_close(std::string_view text, bool exact, bool 
             if (implicit_end) { return ReasoningCloseScan{.close = marker}; }
             return ReasoningCloseScan{.hold = text.size() - marker};
         }
-        if (is_close_separator(text[after])) { return ReasoningCloseScan{.close = marker}; }
+        if (is_close_separator(text[after]) || is_answer_start(text[after])) {
+            return ReasoningCloseScan{.close = marker};
+        }
         search = after;
     }
     return ReasoningCloseScan{.hold = longest_suffix_prefix(text, kThinkClose, true)};
