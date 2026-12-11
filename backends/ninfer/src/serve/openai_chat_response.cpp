@@ -291,7 +291,8 @@ OpenAIChatResponseIdentity make_openai_chat_response_identity(std::string model)
 
 std::string make_chat_completion_response(const OpenAIChatResponseIdentity& identity,
                                           const GenerationOutcome& outcome,
-                                          std::optional<int> top_logprobs) {
+                                          std::optional<int> top_logprobs,
+                                          bool reasoning_content_fallback) {
     Json message = {{"role", "assistant"}, {"content", outcome.text}, {"refusal", nullptr}};
     const bool has_tool_calls = !outcome.tool_calls.empty();
     // vLLM/SGLang-compatible reasoning_content preserves the Engine's Reasoning/Content split.
@@ -300,6 +301,10 @@ std::string make_chat_completion_response(const OpenAIChatResponseIdentity& iden
         const std::vector<ToolCall> calls = materialize_tool_calls(outcome.tool_calls);
         message["content"]    = outcome.text.empty() ? Json(nullptr) : Json(outcome.text);
         message["tool_calls"] = tool_calls_json(calls, false);
+    } else if (reasoning_content_fallback && outcome.text.empty() && !outcome.reasoning.empty()) {
+        // Weights that keep the answer inside the thinking block still serve clients that read
+        // only `content`; the reasoning is preserved alongside it.
+        message["content"] = outcome.reasoning;
     }
 
     Json payload       = base_payload(identity, "chat.completion");
@@ -318,10 +323,12 @@ std::string make_chat_completion_response(const OpenAIChatResponseIdentity& iden
 
 OpenAIChatStream::OpenAIChatStream(OpenAIChatResponseIdentity identity, bool include_usage,
                                    bool timings_per_token, bool return_progress,
-                                   bool usage_chunk_choice, std::optional<int> top_logprobs)
+                                   bool usage_chunk_choice, std::optional<int> top_logprobs,
+                                   bool reasoning_content_fallback)
     : identity_(std::move(identity)), top_logprobs_(top_logprobs), include_usage_(include_usage),
       timings_per_token_(timings_per_token), return_progress_(return_progress),
-      usage_chunk_choice_(usage_chunk_choice) {}
+      usage_chunk_choice_(usage_chunk_choice),
+      reasoning_content_fallback_(reasoning_content_fallback) {}
 
 std::string OpenAIChatStream::start() {
     if (started_ || finished_) { throw std::logic_error("OpenAI Chat stream already started"); }
@@ -446,6 +453,12 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
     const std::string content_suffix = outcome.text.substr(content_.size());
     if (!content_suffix.empty()) {
         events.push_back(chunk(identity_, Json{{"content", content_suffix}}, nullptr,
+                               include_usage_, output_timings));
+    }
+    if (reasoning_content_fallback_ && outcome.tool_calls.empty() && content_.empty() &&
+        outcome.text.empty() && !outcome.reasoning.empty()) {
+        // One final content delta carries a turn whose answer never left the thinking block.
+        events.push_back(chunk(identity_, Json{{"content", outcome.reasoning}}, nullptr,
                                include_usage_, output_timings));
     }
 

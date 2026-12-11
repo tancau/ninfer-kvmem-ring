@@ -527,6 +527,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --usage-chunk-choice          give the streamed usage chunk a zero-delta\n"
            "                                choice, for strict parsers that reject\n"
            "                                choices:[]\n"
+           "  --reasoning-content-fallback  when a turn ends with reasoning but no\n"
+           "                                content, also publish the reasoning as\n"
+           "                                content (one final delta when streaming)\n"
            "\n"
            "NETWORK & LIMITS\n"
            "  --host H                      listen address (default 127.0.0.1)\n"
@@ -1664,6 +1667,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
         if (arg == "--usage-chunk-choice") {
             options.usage_chunk_choice = true;
+            continue;
+        }
+        if (arg == "--reasoning-content-fallback") {
+            options.reasoning_content_fallback = true;
             continue;
         }
         if (arg == "--temperature") {

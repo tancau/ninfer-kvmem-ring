@@ -381,7 +381,9 @@ Qwen4 三项全面领先，且每题更省 token。注：HumanEval 30 题为小�
 
 **Qwen4 已切换为生产**：
 - 8082 引擎：full.ninfer，host 专家 + expert-cache 7168/`--host-cache-mib 512`、
-  int8 KV、vision、MTP 2 drafts、max-context 32768；开思考（模板默认）。
+  int8 KV、vision、MTP 2 drafts、**max-context 262144 + `--kv-resident 512`**；开思考（模板默认）。
+  32K 上下文在 DSH 24 轮 agent 请求中 prompt 14.6K + 输出 18.2K 即撞满被截断（context capacity），
+  故生产改为 256K streaming KV（CLI 实测 256K 33.5 tok/s，32K 起自动 gather）。
 - 8081 keepalive proxy → 8082；8080 Qwen4 WebUI shim（vision=true，max_tokens 2048）。
 - 生产守护脚本已停止（按用户要求改为手动启动）；Bonsai 不再占用 8082。
 - 已验证：8080 端到端聊天正常、/props n_ctx=32768、/v1/models 报 vision=true。

@@ -62,8 +62,8 @@ def build_props():
     return {
         "default_generation_settings": {
             "params": {
-                "n_predict": 2048,
-                "max_tokens": 2048,
+                "n_predict": 8192,
+                "max_tokens": 8192,
                 "temperature": 1.0,
                 "top_p": 0.95,
                 "top_k": 20,
@@ -143,7 +143,7 @@ class Handler(BaseHTTPRequestHandler):
                         if isinstance(n_predict, (int, float)) and n_predict > 0:
                             body["max_tokens"] = int(n_predict)
                         else:
-                            body["max_tokens"] = 2048
+                            body["max_tokens"] = 8192
                     payload = json.dumps(body).encode()
             except (ValueError, UnicodeDecodeError):
                 pass
@@ -275,3 +275,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

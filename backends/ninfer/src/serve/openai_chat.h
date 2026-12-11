@@ -45,7 +45,8 @@ OpenAIChatResponseIdentity make_openai_chat_response_identity(std::string model)
 // alternatives each token reports.
 std::string make_chat_completion_response(const OpenAIChatResponseIdentity& identity,
                                           const GenerationOutcome& outcome,
-                                          std::optional<int> top_logprobs = std::nullopt);
+                                          std::optional<int> top_logprobs = std::nullopt,
+                                          bool reasoning_content_fallback = false);
 
 // Pieces the text-completion endpoints share with Chat Completions: llama.cpp's `timings` object of
 // a finished generation and the live snapshot of one under way, its `prompt_progress` object, and
@@ -62,7 +63,8 @@ public:
     OpenAIChatStream(OpenAIChatResponseIdentity identity, bool include_usage,
                      bool timings_per_token = false, bool return_progress = false,
                      bool usage_chunk_choice = false,
-                     std::optional<int> top_logprobs = std::nullopt);
+                     std::optional<int> top_logprobs = std::nullopt,
+                     bool reasoning_content_fallback = false);
 
     std::string start();
     void note_start(const ninfer::GenerationStart& start);
@@ -91,6 +93,7 @@ private:
     bool timings_per_token_                 = false;
     bool return_progress_                   = false;
     bool usage_chunk_choice_                = false;
+    bool reasoning_content_fallback_        = false;
     bool started_                           = false;
     bool admitted_                          = false;
     bool progress_started_                  = false;

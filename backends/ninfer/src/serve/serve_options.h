@@ -199,6 +199,11 @@ struct ServeOptions {
     // OpenAI-conformant empty choices array. Strict client parsers (GitHub Copilot) reject the
     // empty array as "Response contained no choices"; the extra choice is inert for other clients.
     bool usage_chunk_choice = false;
+    // --reasoning-content-fallback: a turn that ends with reasoning but no content (Qwen4-style
+    // weights that keep the answer inside the thinking block) also publishes the reasoning as
+    // content, so clients that read only `content` still receive the answer. Streaming clients get
+    // it as one final content delta at finish; turns with tool calls are left untouched.
+    bool reasoning_content_fallback = false;
     // Process-level explicit overrides layered between registered model/mode defaults and request
     // fields. An omitted seed is replaced per request with a fresh random seed.
     SamplingOverrides sampling_overrides;

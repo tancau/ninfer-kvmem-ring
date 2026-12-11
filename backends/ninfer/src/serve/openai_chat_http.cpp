@@ -99,7 +99,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             set_ngram_generation_header(res, outcome.metrics.ngram_archive);
             set_owned_json_content(res, make_chat_completion_response(
                                        identity, outcome,
-                                       request.generation.reported_top_logprobs()),
+                                       request.generation.reported_top_logprobs(),
+                                       options_.reasoning_content_fallback),
                                    prepared.lifetime);
         } catch (const std::exception& exception) {
             lifecycle->response_failure(make_internal_request_failure(
@@ -120,7 +121,8 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         auto encoder = std::make_shared<OpenAIChatStream>(identity, request.include_usage,
                                                           timings_per_token, return_progress,
                                                           options_.usage_chunk_choice,
-                                                          request.generation.reported_top_logprobs());
+                                                          request.generation.reported_top_logprobs(),
+                                                          options_.reasoning_content_fallback);
 
         prepare_sse_response(res);
         res.set_chunked_content_provider(
