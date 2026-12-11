@@ -346,3 +346,13 @@ Qwen4 按最终生产配置（开思考、vision、MTP）单独跑同一套难�
 **11/11**（GSM8K 46、折扣 54、数列 42、鸽笼 4、骰子 5/36、strawberry 3、9.9、MMLU B/A、
 vision 红圈 2.5s）。所有回答 content 为空、答案在 `reasoning_content` 末尾——与“默认开思考”的
 决定一致。对照：Qwen4 关思考时 10/11（GSM8K 34）；Bonsai 开思考 11/11。
+
+## 稳定性修复：host cache 上限（2026-12-11）
+
+压测发现：不限制 hybrid prefix cache 的 pinned host 内存时，引擎在约第 43 个**不同 prompt**
+的请求上 `cudaMallocHost` 失败（每次 pin 72 MiB；崩溃日志显示 GPU 仍有 1.3-3.0 GiB 空闲，
+所以不是显存问题，而是 WDDM 下 pinned host 映射累积到上限），随后引擎停止服务（exit 2）。
+
+修复：生产与测试启动统一加 `--host-cache-mib 512`（有界缓存，超出即淘汰）。
+60 个连续不同 prompt 压测 60/60 通过（此前第 43 个必崩）。
+该参数已写入 `serve-qwen4.bat`（8082）和 `serve-qwen4-vision.bat`（8092）。
