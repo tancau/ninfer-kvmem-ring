@@ -356,3 +356,23 @@ vision 红圈 2.5s）。所有回答 content 为空、答案在 `reasoning_conte
 修复：生产与测试启动统一加 `--host-cache-mib 512`（有界缓存，超出即淘汰）。
 60 个连续不同 prompt 压测 60/60 通过（此前第 43 个必崩）。
 该参数已写入 `serve-qwen4.bat`（8082）和 `serve-qwen4-vision.bat`（8092）。
+
+## 标准基准对比（2026-12-11，同机串行单引擎）
+
+数据集：GSM8K test 随机 200 题（0-shot，末行 `#### 数字` 判分）、MMLU test 200 题
+（16 学科，0-shot，字母判分）、HumanEval 30 题（0-shot，执行官方单元测试 pass@1）。
+两边同一批题、同 prompt、temperature 0、presence/frequency penalty 显式置 0（覆盖 Bonsai
+生产默认的 0.8/0.2）。Qwen4 开思考；答案在 reasoning 尾部判分；Bonsai content 判分。
+
+| 基准 | Bonsai 2.5 27B | Qwen4 35B-A3B |
+|---|---|---|
+| GSM8K-200 | 91.5% (183) | **97.0%** (194) |
+| MMLU-200 | 65.5% (131) | **86.5%** (173) |
+| HumanEval-30 | 73.3% (22) | **100.0%** (30) |
+| GSM8K 平均耗时 | 3.9s/题，339 tok | **3.7s/题，228 tok** |
+| MMLU 平均耗时 | 6.4s/题 | **3.8s/题** |
+| HumanEval 平均耗时 | 7.7s/题 | **5.8s/题** |
+
+Qwen4 三项全面领先，且每题更省 token。注：HumanEval 30 题为小样本；MMLU 0-shot 的
+判分从 reasoning 尾部取最后字母，属于偏宽松口径，但两边同规则。
+基准期间发现并修复 host cache 上限问题（见上一节）。
