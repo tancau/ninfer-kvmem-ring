@@ -15,7 +15,7 @@
 
 ## 下载
 
-- 一键部署包（18 KB，脚本 + 配置 + WebUI + keepalive + 模板，不含模型）：
+- 一键部署包（自动拉源码、编译、下载模型、转换、启动）：
   `https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy.zip`
 - 完整代码：
   `https://github.com/tancau/ninfer-kvmem-ring/tree/qwen4-moe-tier0`
@@ -24,13 +24,17 @@
 
 ## 一键部署包用法
 
-1. 解压，编辑 `config.ps1` 填引擎、模型、ngram 表、Python 路径；
-2. 双击 `start-qwen4.bat`；
-3. 浏览器打开 `http://localhost:8080/`，API 在 `http://127.0.0.1:8081/v1`；
-4. `stop-qwen4.bat` 停止。
+**全自动**：解压后双击 `auto-setup.bat`。首次会自动：
+1. 检测 Git / CMake / Ninja / VS Build Tools / CUDA / Python；
+2. 克隆 NInfer 源码（分支 qwen4-moe-tier0）；
+3. 没有依赖时用 vcpkg 安装 ffmpeg/curl/zlib 并编译 `ninfer-serve`；
+4. 从 HuggingFace 下载模型（`-ModelRepo`），或使用 `-ModelDir` 本地目录；
+5. 转换出 `full.ninfer` / `ngram.ninfer`，生成配置并启动。
 
-包内已内置 `--host-cache-mib 512`（否则约 43 个不同 prompt 后 pinned OOM），
-并默认开思考、vision、MTP。模型 artifact 需自行准备（本包不含 15GB 模型）。
+约 40GB 下载、80GB 磁盘；`-DryRun` 只检测不执行，`-SkipBuild/-SkipModel/-SkipConvert/-SkipStart` 可分阶段跳过。
+
+**已有模型和引擎**：编辑 `config.ps1` 后双击 `start-qwen4.bat`；`stop-qwen4.bat` 停止。
+包内已内置 `--host-cache-mib 512`（否则约 43 个不同 prompt 后 pinned OOM），默认开思考、vision、MTP。
 
 ## 章节（可贴到 B 站简介）
 

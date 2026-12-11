@@ -398,3 +398,9 @@ Qwen4 三项全面领先，且每题更省 token。注：HumanEval 30 题为小�
 不含模型）。内含 `start-qwen4.bat/.ps1`、`stop-qwen4.bat/.ps1`、`config.ps1`、`webui-qwen4.py`、
 `keepalive_proxy.py`、`chat_template.jinja`、`README.md`。一键启动 8082 引擎 + 8081 keepalive
 + 8080 WebUI，默认开思考/vision/MTP 与 `--host-cache-mib 512`。下载链接已写入视频结尾与简介。
+
+**一键包升级为自动安装（2026-12-11）**：新增 `auto-setup.ps1/.bat`：检测工具链（缺 CMake/Ninja 时
+自动使用 VS 内置）→ 克隆仓库 → 无依赖时引导 vcpkg 安装 ffmpeg/curl/zlib 并编译 → 从 HuggingFace
+下载模型（`-ModelRepo`，或 `-ModelDir` 本地）→ 建转换 venv（CPU torch + gguf）→ 转换 full/ngram →
+生成 config 并启动。支持 `-DryRun` 与分阶段跳过。已在本机 -DryRun 验证全部阶段可正确跳过/执行。
+模型 GGUF 未携带公开 HF 仓库地址，自动下载需使用者提供 `-ModelRepo` 或先 `huggingface-cli login`。
