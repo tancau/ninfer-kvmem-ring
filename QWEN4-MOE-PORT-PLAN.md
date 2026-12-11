@@ -421,3 +421,14 @@ DSH 在 24 轮 agent 请求中 prompt 14,616 + 输出 18,153 = 32,769，撞上 3
 - `enable_thinking=false`：content 正常、reasoning 为空，不受影响。
 
 WebUI shim 默认输出从 2048 提到 8192；部署包增加 `ReasoningFallback` 开关（默认开）。
+
+## 生产启动策略：仅手动（2026-12-11）
+
+已禁用两个开机触发（BootTrigger）的生产任务：
+- `FazhihuiChatService`：原来开机运行 `start_chat_services.ps1 -Watch`，会自动拉起 8082；
+- `BonsaiDSpineProd`：原来开机运行 DSpine production_supervisor；
+- `FazhihuiModelService` 原本已禁用。
+
+当前 Qwen4 生产由 `serve-qwen4-prod.bat` 手动启动（8082 引擎 + 8081 keepalive + 8080 WebUI）。
+仍保留的自动任务是每日 23:59 的构建/质量任务（BonsaiBuildKeep、BonsaiQualityBaseline、
+BonsaiQualityKeep），它们不是开机触发；若也会抢卡可一并禁用。
