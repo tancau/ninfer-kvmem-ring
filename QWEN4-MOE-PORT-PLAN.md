@@ -306,3 +306,29 @@ prefill 820-880 tok/s）、vision 红圈识别、404/400 错误处理、shim /to
   生产可按需选 vision 开（UI 图片）或关（更快）；两套启动脚本均已就绪。
 - 长上下文（64K+）服务化需要 `--kv-resident 512` 与更大 `--max-context`，切换时再定。
 - 测试期间生产守护脚本仍会自动抢占 8082；Qwen4 测试/生产启动请先停守护或换端口。
+
+## 同机 A/B 对比（2026-12-11，串行单引擎）
+
+生产参数各自独占 GPU 顺序跑：Bonsai 2.5 27B（8082 生产命令行）vs Qwen4 35B-A3B
+（8092，vision + `--no-thinking` + MTP）。同批 prompt，HTTP 直连。
+
+### 速度
+| 测试 | Bonsai | Qwen4 |
+|---|---|---|
+| 短对话 wall / TTFT | 6.5s / 2.4s（54 tok，46 思考） | **0.9s / 0.5s**（7 tok，0 思考） |
+| 16K needle wall | 20.3s（TTFT 19.5s，prefill 823，decode 78.1） | **11.9s**（TTFT 11.7s，prefill **1371**，decode 54.5） |
+| 32K needle wall | 43.5s（TTFT 41.6s，prefill 771，decode 52.8） | **25.9s**（TTFT 25.7s，prefill **1245**，decode 57.9） |
+| 并发 2 路 | 1.8s | **0.7s** |
+needle 两边都正确召回 `BLUE-FALCON-7391`。Qwen4 总延迟低约 40%（prefill 快 50-70%，
+Bonsai 的 decode 虽高但混着思考 token，总 wall 反而慢）。
+
+### 质量（难度题组，自动判分，max_tokens 512）
+GSM8K 应用题、连环折扣、数列推理、鸽笼抽袜、骰子概率、strawberry 数 r、9.11 vs 9.9、
+MMLU 式两题、可执行验证的斐波那契代码、vision 红圈。
+- Bonsai（默认开思考，预算 8192）：**11/11**；
+- Qwen4（`--no-thinking` 服务默认）：**10/11**，唯一失分是 GSM8K 多步算术（答 34，正确 46）；
+  用 `reasoning_effort=low` 复测它能把 46 算对（推理里 3*12=36-8=28+18=46），
+  但该模型开思考时答案永远留在思考块、content 为空（见上文雷霆思考问题），
+  所以服务默认只能关思考 —— 这是 Qwen4 当前的能力/形式权衡，不是移植缺陷。
+- 判卷脚本经验：max_tokens 太小会把思考型模型的答案切在思考里（Bonsai 曾因此假性失败），
+  质量题统一 512 后公平。
