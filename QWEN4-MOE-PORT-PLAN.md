@@ -502,3 +502,76 @@ CUDA Graph 按请求启用（代码改动，文本请求走图、媒体请求 ea
 结论：仍有可测项，但都属于小收益或带质量/资源代价。继续 A/B 必须停生产（单卡不能共存），
 本轮未改动生产配置；后续 A/B 需用户确认停机后再跑。
 
+## 深度审计纠正与剩余项（2026-12-12，只读核查，未改生产）
+
+上一节的候选清单有误，必须纠正：`--fast-prefill-kernel`、`--prefill-cublas`、
+`--gdn-state-fp16`、`--mlp-a8-decode`、`--embedding-q4/q6`、`--lm-head-q4/q6`、
+`--mtp-experts-q4` 在 Qwen4Exp 路径上没有消费点。证据：Qwen4 专用
+`LoadOptions` 只有 artifact/ranks/stage_layers/experts/vision/mtp
+（models/qwen4_exp/model.h:96-110），core 只设置这几项
+（runtime/engine/qwen4_exp_core.cpp:213-219）；`ExecutorOptions` 无这些字段
+（models/qwen4_exp/executor.h:42-83）；GDN recurrent 池默认 FP32 且调用处
+显式 FP32（executor.cpp:2398）；cuBLAS/fast-prefill 只在 qwen3_5 的
+execution/parameters.cpp 与 program 路径消费。误开这些旗只改日志，不加速；
+要生效得先改 Qwen4 核。`--mlp-a8-decode` 同理：Qwen4 专家 A8 由 artifact
+policy 决定（executor.cpp:335），不是这个旗。
+
+### P0 可靠性（先于性能）
+- 生产进程仍在 OpenCode Job 内（Start-Qwen4-Prod.ps1:61-63 普通
+  Start-Process）；今天 OpenCode 重启已实际杀掉生产。应改手动触发的
+  计划任务/服务启动（仍不恢复开机自启）。
+- pids.json 记的是 wrapper PID，不是引擎 PID（实测 14488 vs 11132）；
+  Stop 脚本盲信 PID 且按 `full.ninfer` 宽泛回退，会误杀 8092 A/B
+  （Start-Qwen4-Prod.ps1:102-106、Stop-Qwen4-Prod.ps1:6-17）。
+- 启动非事务：失败不回滚、proxy 无 readiness、WebUI /health 恒 ok
+  （tools/webui-qwen4.py:217-218）、失败仍打印 ready
+  （Start-Qwen4-Prod.ps1:65-110）。
+- 生产专家画像仍逐请求原地 trunc 写且抛异常可中断完成路径
+  （expert_profile.cpp:58-64、qwen4_exp_core.cpp:1707-1710）；应停用
+  steady-state `--expert-profile-out` 或改临时文件原子替换 + 备份。
+
+### 性能候选（按预期收益，均需停机 A/B）
+1. `--expert-cache-mib auto` 取代显式的 7168：显式值只按“free−1536MiB”
+   截断（executor.cpp:1654-1666），auto 还会在 warmup 后按
+   `640MiB+snapshots` 余量二次增长（qwen4_exp_core.cpp:61,288-294），
+   且自动开 prefill 双缓冲（product/hybrid_expert_options.h:35-38）。
+   先看启动日志 expert cache 是否 >2955MiB，再测三项基线。
+2. `--lookup-ngram 8`：Qwen4 核支持（qwen4_exp_core.cpp:136-137,2374-2396），
+   精确验证、错误只损吞吐；上游实测约 +3%（runtime/contract/lookup_draft.h:23-46）。
+   对本机工具/代码重复流量值得测，散文预计无收益。
+3. `--draft-min-p 0.5`：仅在引擎自动选 MTP 时默认开启
+   （runtime/engine/engine.cpp:71-76、engine_options.h:77-78），生产显式
+   `--spec mtp` 时为 0。开启后每步同步读置信度（executor.cpp:3943-3953），
+   省拒绝草稿与同步成本对冲，必须 A/B 散文。
+4. `--device-profile calibrate` 写独立 `--device-profile-path` A/B：
+   当前文件画像因 route catalog 不匹配被忽略、用 built-in 78 条
+   （engine.log 11:45 警告）；校准约 35–75s（docs/device-profiles.md:39-43）。
+5. `--prefill-chunk 512`（单独，不带 cuBLAS）：当前 256 时 span 专家组
+   已达 2048 tokens（executor.cpp:729-732,3022-3025）；加大 chunk 主要
+   影响未缓存 prefill，workspace 与 free 余量代价需同测。
+6. 工具流量长思考：日志多次 `tool calls recovered from unclosed thinking`，
+   可 A/B `--default-thinking-budget`（无/1024/2048/4096）与
+   `--reasoning-loop conclude`（serve_options.cpp:488-498），指标同时看
+   总时长与工具调用合法性；这会改变输出风格，需用户同意质量取舍。
+7. 低优先：ngram `ram-hot 4096`/`mmap`（基线 16K prefill 的 stall 仅约
+   0.13%，主要是 p99 尾巴）；`--host-cache-mib auto`/加大（当前单会话命中
+   中位 99.1%，只对分叉/多会话有意义）；artifact 从 I: RAID 迁到本地
+   NVMe/SSD 只改善重启（weights 阶段 host 读取占大头，CUDA graphs 仅约 2s）。
+
+### 已优化或已排除
+- 并发 1（用户决定）；CUDA Graph 已开（媒体序列 eager，文本走图）；
+  上下文缓存中位命中 99.1%、TTFT 中位约 1.2s；专家画像已切换生产流量；
+  HAGS 已开、GPU 无温控/功耗限频。
+- 流式 KV（主机池）已实测 decode 12.3 tok/s，不可取，必须保留 gather
+  （本文件 32K 一节）；全量 ngram RAM 不可行（表 20.27GiB vs 空闲 11.4GiB）；
+  Vision overlay 被 Qwen4 核拒绝（qwen4_exp_core.cpp:109-112）；
+  ngram copy drafts 对该模型不可用（同文件:127-130）；
+  IQ4_XS + disk 专家此前已判定不划算（本文件 IQ4_XS 一节）。
+
+### 服务链路
+- keepalive 在上游响应头到达前先发 SSE 注释（ProgramData
+  keepalive_proxy.py:165-172 对比 :305-306），是潜在帧错误；应禁止
+  header 前注入，并补 fake-upstream 延迟响应头测试。
+- WebUI 流式 `upstream.read(1024)`（tools/webui-qwen4.py:180-186）可试
+  `read1(1024)` 降小帧延迟，需测试确认。
+
