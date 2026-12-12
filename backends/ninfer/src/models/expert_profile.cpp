@@ -5,6 +5,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 namespace ninfer::models {
 namespace {
@@ -58,10 +59,30 @@ ExpertRouteCounts read_expert_profile(const std::filesystem::path& path,
 void write_expert_profile(const std::filesystem::path& path,
     const artifact::ArtifactId& artifact, const ExpertRouteCounts& counts) {
     const nlohmann::json data{{"version", 1}, {"artifact_id", identity(artifact)}, {"counts", counts}};
-    std::ofstream file(path, std::ios::trunc);
-    file << data.dump() << '\n';
-    file.close();
-    if (!file) { throw std::runtime_error("cannot write expert profile " + path.string()); }
+    // Write beside the destination and rename over it: an interrupted write must never
+    // truncate the only profile the next start seeds the expert cache from.
+    std::filesystem::path tmp = path;
+    tmp += ".tmp";
+    {
+        std::ofstream file(tmp, std::ios::trunc);
+        if (!file) { throw std::runtime_error("cannot write expert profile " + tmp.string()); }
+        file << data.dump() << '\n';
+        file.close();
+        if (!file) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            throw std::runtime_error("cannot write expert profile " + tmp.string());
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        throw std::runtime_error("cannot install expert profile " + path.string() + ": " +
+                                 ec.message());
+    }
 }
 
 std::optional<ExpertRouteCounts> builtin_expert_profile(std::string_view family,

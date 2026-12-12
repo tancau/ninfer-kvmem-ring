@@ -594,3 +594,19 @@ calibrate 与基线在噪声范围内且启动慢约 150s，**不采用**。
 三项组合已写入生产脚本并经 8081 复测（vision 红圈冒烟正常，16K needle
 正确）。部署包同步为 v10（ExpertCacheMiB="auto"、新增 LookupNgram/DraftMinP）。
 
+## P0 可靠性修复（2026-12-13，已上线验证）
+
+- 画像原子写：`write_expert_profile` 改为写同目录 `.tmp` 后 rename 安装，
+  中断不再截断唯一生产画像；`Executor::save_expert_profile` 改为 best-effort，
+  写失败不再中断请求完成路径。验证：重编译后生产重启正常，请求后画像
+  JSON 完好、无 .tmp 残留。
+- 启动脚本（Bonsai-App）：记录真实引擎 PID（wrapper 的子进程）与各进程
+  创建时间，逐个启动即落盘；先验 chat 模板与 WebUI 资源；proxy 增加就绪
+  检查；WebUI 就绪改为整链检查（8080→8081→8082 的 /v1/models），失败
+  回滚已启动进程且不报 ready、不开浏览器。
+- 停止脚本：只杀经身份校验（镜像名+命令行+创建时间）的记录进程；
+  兜底按端口监听者校验，A/B 实例（8092）不再被误杀。完整停→启闭环
+  验证通过：四个进程按真实 PID 干净停止，重启整链 200。
+- 尚未做：进程脱离 OpenCode Job（OpenCode 重启仍会杀生产）、keepalive
+  header 前注入帧错误、部署包缺 UI 资源；列为下一项。
+

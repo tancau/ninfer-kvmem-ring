@@ -4482,11 +4482,14 @@ std::string Executor::expert_cpu_description() const {
 void Executor::save_expert_profile() const {
     const auto& path = impl_->options.hybrid_experts.record_profile;
     if (path.empty()) { return; }
-    if (impl_->hybrid) {
-        write_expert_profile(path, impl_->model.info().artifact_id, impl_->hybrid->route_counts());
-    } else if (impl_->cache) {
-        write_expert_profile(path, impl_->model.info().artifact_id, impl_->cache->totals());
-    }
+    // Best effort: recording runs inside request completion and must never fail a request.
+    try {
+        if (impl_->hybrid) {
+            write_expert_profile(path, impl_->model.info().artifact_id, impl_->hybrid->route_counts());
+        } else if (impl_->cache) {
+            write_expert_profile(path, impl_->model.info().artifact_id, impl_->cache->totals());
+        }
+    } catch (...) {}
 }
 void Executor::bind_cancellation(const std::atomic<bool>* cancelled) noexcept {
     // Also drains partially enqueued work on exception paths before the request's borrowed flag
