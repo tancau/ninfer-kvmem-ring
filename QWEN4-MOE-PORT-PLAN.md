@@ -629,3 +629,15 @@ calibrate 与基线在噪声范围内且启动慢约 150s，**不采用**。
 生产脚本同时开启 `--request-log-jsonl`（64 MiB 轮转×4），后续优化以
 逐请求记录（thinking tokens、专家命中、ngram）为准。
 
+## 进程脱离 OpenCode Job（2026-12-13，已上线验证）
+
+- 实测当前 shell 的 Job 不允许 breakaway（CreateProcess 返回访问拒绝，
+  已回退并警告），改走计划任务。
+- 新增手动任务 `Qwen4Prod`（`tools/install-prod-task.ps1` 生成，XML 无
+  触发器、InteractiveToken、HighestAvailable）：Start bat 改为先确保任务
+  存在，再 `schtasks /Run`，最后轮询整链就绪。任务进程由调度服务树
+  创建，不在调用方 Job 内，OpenCode 重启不再连坐生产。
+- 验证：一次性测试任务的子进程在动作退出后仍存活；正式停→启闭环后
+  整链 200，任务 triggers=0、next_run 为空（无开机/定时自启）。
+- 停止脚本不变（按 PID 身份校验，与 Job 无关）。
+
