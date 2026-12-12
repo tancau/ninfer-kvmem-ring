@@ -610,3 +610,22 @@ calibrate 与基线在噪声范围内且启动慢约 150s，**不采用**。
 - 尚未做：进程脱离 OpenCode Job（OpenCode 重启仍会杀生产）、keepalive
   header 前注入帧错误、部署包缺 UI 资源；列为下一项。
 
+## 第二批维护窗口 A/B（2026-12-13，均不采用）
+
+底座为当前生产配置（auto 缓存/lookup 8/draft-min-p 0.5）。基线：
+计数 90.0、散文 51.5、16K prefill 1294、复制编辑 104.1 tok/s，
+专家缓存 3840 MiB、workspace 939 MiB。
+
+- `--default-thinking-budget 1024/2048`：**否决**。工具任务思考量仅
+  67–87 tokens，预算无收益；而 1024 在长思考（1564 tokens）触发引擎级
+  致命错误 `canonical thinking control did not close the reasoning
+  channel`，引擎停服（exit 2）。思考预算在该模型上不可用。
+- `--prefill-chunk 512`：workspace 939→1499 MiB，专家缓存
+  3840→3233 MiB；计数 89.3、散文 52.7、prefill 1256、复制 100.9，
+  无净收益。**否决**。
+- `--draft-tokens 6`（自适应）：计数 96.3（+7%），但散文 50.1、
+  复制编辑 90.7（基线 104.1，−13%），与本机工具流量不合。**否决**。
+
+生产脚本同时开启 `--request-log-jsonl`（64 MiB 轮转×4），后续优化以
+逐请求记录（thinking tokens、专家命中、ngram）为准。
+
