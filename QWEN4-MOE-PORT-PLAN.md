@@ -477,3 +477,28 @@ CUDA Graph 按请求启用（代码改动，文本请求走图、媒体请求 ea
 `expert-profile-prod.bin`（38 KB），重启改用它播种。复测：计数 87.5、散文 48.2 tok/s，
 16K prefill 1298 且召回正确（此前计数画像为 84.5/45.8）。生产脚本在 prod 画像存在时优先用它。
 后续真实流量会继续更新该文件（每次启动仍保留 count15k 回退）。
+
+## 剩余优化筛查（2026-12-12，未改动生产）
+
+线上日志确认：缓存的 device profile 因 route catalog 哈希不匹配
+（ac2d7b3e311831b0 vs 8837c19c5374f4ab）被忽略，当前用的是 built-in 78 条路由；
+`--device-profile calibrate` 会在启动时一次性重校准，并可写入 `--device-profile-path`
+指定的独立文件，无质量代价。
+
+基线 A/B（8092，与生产同参数）实测：计数 86.2 tok/s（MTP 97.8%）、散文 48.6 tok/s、
+16K prefill 1.30k tok/s，与生产复测的 87.5/48.2/1298 一致，说明测法可信。
+
+候选与代价（源码及官方实验文档）：
+
+- `--ngram-residency ram`：**不可行**，ngram 表 20.27 GiB，机器空闲内存仅 11.4 GiB。
+  替代：`--ngram-residency ram-hot --ngram-ram-mib 4096`（热行常驻）或 `--ngram-io mmap`。
+- `--fast-prefill-kernel`：int8 KV 的 FP16 PV 快速 prefill 核，小 perplexity 代价；
+  built-in profile 的 `attn_prompt_fast` 在 32K/131K 可能已开启，需 A/B 才知道是否重复。
+- `--prefill-cublas`：官方 +0.156% perplexity，prefill 快 43–83%；workspace 随 chunk
+  增大明显（chunk 4096 时 155.6 → 661.2 MiB），当前只剩约 1.1 GiB 余量。
+- `--gdn-state-fp16`：官方 perplexity 无变化、约 +2% decode、host state 减半，最安全。
+- `--mlp-a8-decode`：官方 +1.3%（8 并发口径），单并发收益未知。
+
+结论：仍有可测项，但都属于小收益或带质量/资源代价。继续 A/B 必须停生产（单卡不能共存），
+本轮未改动生产配置；后续 A/B 需用户确认停机后再跑。
+
