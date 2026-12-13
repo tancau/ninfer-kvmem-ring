@@ -663,3 +663,24 @@ calibrate 与基线在噪声范围内且启动慢约 150s，**不采用**。
   测试首帧转发 0.01s。生产已重启加载，整链验证通过。
 - 部署包同步为 v11。
 
+## 思考预算停服修复与上线（2026-12-13）
+
+症状：DSH 提示达到输出 token 上限、回答截断。生产请求日志（53 请求）
+思考分布：p50=230、p90=2621、>4096 仅 2 条、max=17136，极端长思考会把
+客户端输出预算吃光。
+
+根因：上一批的 `--default-thinking-budget 1024` 在 8092 复现引擎级停服
+（`canonical thinking control did not close the reasoning channel`，
+exit 2）。机理：注入的 canonical close span 里 `</think>` 解码字节为空
+（该产物 tokenizer 把该标记记为空片），语义状态永远关不上，preview 抛
+logic_error 而非请求级结束。
+
+修复：`output_session.cpp` 的 `preview_control` 在 span 喂完时强制关闭
+semantic/presentation 两侧的 reasoning 状态并清 pending（与预算边界处
+已有的手动关闭先例一致）。复测：1024 档下复制编辑思考精确截断在 1024、
+回答完整、引擎存活，后续工具请求正常。
+
+上线：生产加 `--default-thinking-budget 8192 --reasoning-loop conclude`
+（按分布只约束极端尾部；loop conclude 复用同一 control span）。
+部署包同步 v12。
+

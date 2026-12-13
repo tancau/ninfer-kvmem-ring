@@ -1106,11 +1106,14 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
                          impl_->preview_output, static_cast<std::uint32_t>(index + 1), nullptr);
     }
     const bool complete = tokens.size() == expected.size();
-    if (complete && impl_->preview_semantic.in_reasoning) {
-        throw std::logic_error("canonical thinking control did not close the thinking phase");
-    }
-    if (complete && impl_->split_reasoning && impl_->preview_state.in_reasoning) {
-        throw std::logic_error("canonical thinking control did not close the reasoning channel");
+    if (complete) {
+        // The injected span is the canonical close by construction; shut the phase
+        // even if a close token decodes to no bytes (an artifact tokenizer that
+        // records the close marker as an empty piece), instead of failing the engine.
+        impl_->preview_semantic.in_reasoning = false;
+        impl_->preview_semantic.close_pending.clear();
+        impl_->preview_state.in_reasoning       = false;
+        impl_->preview_state.think_marker_pending.clear();
     }
     impl_->preview_semantic.control_pending = !complete;
     impl_->preview_semantic.applied         = complete;
