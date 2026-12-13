@@ -216,11 +216,8 @@ def read_headers(
             buf += chunk
             last_ka = time.time()
         elif allow_keepalive and client is not None and time.time() - last_ka >= keepalive:
-            try:
-                client.sendall(frame)
-                _metric("keepalives")
-            except OSError:
-                return buf, b""
+            # Never write before the upstream status line: pre-header bytes corrupt
+            # HTTP framing. Heartbeats start after headers arrive.
             last_ka = time.time()
         if len(buf) > 1024 * 1024:
             raise RuntimeError("header block too large")

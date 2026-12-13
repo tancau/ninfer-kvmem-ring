@@ -641,3 +641,25 @@ calibrate 与基线在噪声范围内且启动慢约 150s，**不采用**。
   整链 200，任务 triggers=0、next_run 为空（无开机/定时自启）。
 - 停止脚本不变（按 PID 身份校验，与 Job 无关）。
 
+## cuBLAS 接入可行性核查（2026-12-13：不接）
+
+- w4 cuBLAS 路由只支持 Q4/Q5 G64 row-split 权重，且融合算子的形状门写死
+  27B：linear_add 要 n=5120（Q5 还要 k=17408/6144），linear_swiglu 要
+  gate_up n=34816，attn/gdn input proj 要 rows=7168、k=5120。
+- 普通 `ops::linear` 没有 cuBLAS 分支；Qwen4Exp 的稠密投影走的正是它。
+- 本模型 hidden=2048，稠密投影形状全部未注册；且产物里 GDN/attention
+  投影只有约三成是 Q4/Q5（其余 IQ/BF16/Q8），chunk=256 也低于宽度门。
+- 接入需新注册整套形状路由、workspace 与校准 bands，预期端到端只有
+  prefill 个位数收益。结论：不接；除非请求日志显示未缓存 prefill 占比
+  显著上升再重估。
+
+## keepalive 帧错误 + WebUI read1（2026-12-13，已上线）
+
+- 三份 keepalive 副本（ProgramData 生产件、仓库 production/、部署包）
+  同步修复：上游响应头到达前不再注入 SSE 注释（会破坏 HTTP 帧），
+  心跳从响应头之后开始。假上游延迟 5s、keepalive=2s 测试：首字节为
+  HTTP 状态行。
+- WebUI shim 流式转发由 `read(1024)` 改为 `read1(1024)`；假 SSE 上游
+  测试首帧转发 0.01s。生产已重启加载，整链验证通过。
+- 部署包同步为 v11。
+

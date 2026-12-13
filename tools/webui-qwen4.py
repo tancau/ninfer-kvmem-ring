@@ -178,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             while True:
-                chunk = upstream.read(1024)
+                chunk = upstream.read1(1024) if hasattr(upstream, "read1") else upstream.read(1024)
                 if not chunk:
                     break
                 try:
