@@ -30,7 +30,7 @@
 ## 链接
 
 - 代码：https://github.com/tancau/ninfer-kvmem-ring/tree/qwen4-moe-tier0
-- 一键部署包 v10：https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v12.zip
+- 一键部署包 v10：https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v13.zip
 - 本视频源文件：https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-p0-optimization.mp4
 
 ## 标签
@@ -41,5 +41,6 @@
 
 全部数字为单机 RTX 3060 12GB 同机实测；计数单轮波动约 83–94 tok/s，
 文中取两轮复测的趋势与最高值。
+
 
 
