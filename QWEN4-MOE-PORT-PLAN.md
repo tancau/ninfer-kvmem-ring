@@ -724,3 +724,43 @@ A/B（8092，当前生产配置，各两轮）：
 - 仍支持预转换 artifact（-ModelFile/-NgramFile 或放 artifacts 目录）和
   -ModelRepo 自定义仓库；UI 资源打入包内，README 同步说明。
 
+## 第二轮优化：chunk128 / rk4v4 / 磁盘水合（2026-12-16~17）
+
+### 阶段 1：_--prefill-chunk 128_--（否决，保留 256）
+同窗口各两轮，rk8v4 底座：
+- base chunk256：workspace 909 MiB，专家缓存 4173–4220 MiB；计数
+  87.6–88.0、散文 56.8–56.8、16K decode 49.5–49.6、16K prefill
+  1327–1332、复制编辑 105.0–105.7。
+- chunk128：workspace **629 MiB**，专家缓存 **4498 MiB**；计数
+  88.4–90.6、散文 58.3–59.5、16K decode 50.9–51.5、复制
+  107.3–108.0，但 16K prefill **1068–1093 tok/s（−18.7%）**。
+prefill 回退超过 3% 验收线，工具短请求 TTFT 敏感，否决。
+
+### 阶段 2：rk4v4 多负载复测（通过，生产切换）
+同窗口配对（chunk256），各 1 次完整套件 + 质量：
+- rk8v4：workspace 909 / 专家缓存 4173 MiB；计数 90.5、散文 56.8、
+  16K decode 49.9（prefill 1299）、复制编辑 105.7 / 111.0 / 109.5
+  （中位 109.5）；GSM8K **94/100**、MMLU 89/100；工具调用合法。
+- rk4v4：state 1070 / workspace 877 / 专家缓存 **4673 MiB**（+500），
+  KV runtime 1.90 GiB；计数 **91.7**、散文 **57.4**、16K decode
+  **58.0**（prefill 1289）、复制编辑 77.3（首次冷调用）/ **119.8 /
+  119.9**（中位 119.8）；GSM8K **98/100**、MMLU 89/100；工具合法、
+  needle 正确。
+之前两次“复制编辑 76”证实是首次调用冷启动效应，非稳态回归。
+决策：采用 rk4v4；16K needle 正确、Vision 红圈正常；生产已重启，
+KV 131072 rk4v4、state 1070、workspace 877、专家缓存 4439 MiB
+（桌面占用波动）、free 676–775 MiB。部署包默认 KvDtype=rk4v4。
+
+### 阶段 3：磁盘会话水合（通过，生产开启）
+在 8092 用 rk4v4 + `--disk-kv-path I:\Bonsai-Project\qwen4-disk-kv
+--disk-kv-gib 16 --disk-kv-restore` 测 16K needle（长提示后发一条
+短请求触发 retire 落盘）：
+- 冷启动：TTFT **12.25s**（prefill 12.24s，computed_prefill 16049，
+  hit 0，路径 root），盘上镜像 177.7 MiB。
+- 杀进程重启后同一提示：TTFT **2.29s**（prefill 0.32s，
+  computed_prefill 6，prefix hit **16043/16049**，路径
+  shared_stable_prefix），总耗时 13.0→3.2s，答案一致。
+生产脚本已开启 `--disk-kv-path I:\Bonsai-Project\qwen4-disk-kv
+--disk-kv-gib 16 --disk-kv-restore`；部署包 v15 增加 DiskKvPath /
+DiskKvGiB（默认安装目录 disk-kv，16 GiB）并说明磁盘上含对话上下文。
+
