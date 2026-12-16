@@ -710,3 +710,17 @@ A/B（8092，当前生产配置，各两轮）：
 4080 MiB、free 740.8 MiB（VRAM headroom 告警消失），8082/8081/8080
 全 200，真实请求通过。部署包同步 v13（KvDtype 可配，默认 rk8v4）。
 
+## 一键包 v14 自动模型下载（2026-12-16）
+
+在 v14 基础上把模型获取也收进一键流程（权重不塞进 zip，因 full.ninfer
+16.4GB + ngram.ninfer 21.8GB 约 38GB，GitHub 放不下）：
+- 双击 auto-setup.bat 无参数且无 artifact/模型目录时，交互提示直接回车即
+  自动下载官方源：基础配置/分词器来自 `Qwen/Qwen4-35B-A3B`，权重来自
+  `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`（IQ3_XXS 第一分片 15.5GB、
+  ngram Q8_0 21.8GB、mmproj BF16 0.9GB），随后走现有转换（约 80GB 磁盘）。
+  也可 `auto-setup.bat -DownloadDefault` 非交互触发。
+- 转换阶段递归查找 GGUF（ngram 在子目录也能找到）；若无 `chat_template.jinja`
+  则从包根复制；-DryRun 会跳过下载后的转换校验。
+- 仍支持预转换 artifact（-ModelFile/-NgramFile 或放 artifacts 目录）和
+  -ModelRepo 自定义仓库；UI 资源打入包内，README 同步说明。
+
