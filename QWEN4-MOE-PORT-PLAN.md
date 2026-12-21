@@ -780,3 +780,42 @@ DiskKvGiB（默认安装目录 disk-kv，16 GiB）并说明磁盘上含对话上
 - 下一步：阶段 2 偷 Seppia `src/kernels/moe/cache.cu` 的图内 per-expert
   LRU remap + miss 直入 slot（对比现有 ExpertTier 每 4 pass 轮次 swap）。
 
+## 第三轮阶段 2：图内 GPU LRU 专家缓存原型（2026-12-22，否决）
+
+按 Seppia `src/kernels/moe/cache.cu` 思路，在 NInfer 的 `ExpertCache` 上做了
+`--expert-cache-lru` 原型（默认关闭，未合并）：
+- 每层一个 remap kernel：路由后统计本层 miss，命中槽更新 LRU 时间戳并 pin 住，
+  在未路由槽里按最久未用选 victim，直接改写 layer 的三张 device 指针表
+  （新专家指到 slot、被逐专家指回 host bytes、超出槽数的 miss 保持 host mapped），
+  同一 stream 上的 fill kernel 再把 pin 住的 host 专家字节拷进 slot；全程可在
+  CUDA Graph 内 replay。
+- 宽 prefill 前后在 `place_pools(true)` / `reclaim` / `give_back` 同步 GPU 槽位
+  分配到场记（CPU 轮次策略停用），保留现有 `mapped` 回退。
+- 试验过程中一次增删结构体后的部分重编造成 ABI 不一致，首次 A/B 的 base 异常
+  （copyedit 输出 2048 截断 / Base hits 异常）已丢弃；以下全部是全量干净重编后的
+  有效对照。
+
+干净重编 A/B（同一窗口、8092、rk4v4，base 02:16 / lru 03:19）：
+- 槽数：base 4439 MiB / 3896 slots；lru 4579 MiB / 4019 slots（free VRAM 波动，
+  LRU 反而略多槽，非容量劣势）。
+- 速度：计数 88.0→**92.7**（+5.3%）；散文 54.0→52.7（−2.4%）；
+  16K needle decode 48.2→47.2（−2.1%，prefill 1100→1136 +3.3%）；needle 命中。
+  复制编辑：106.2→78.8（首次冷调用 −25.8%）/ 113.7→100.7（−11.4%）/
+  114.0→120.8（+6.0%）；三次均 out=1526、rename/lines 正确。
+  工具：find-cache wall 3.0→5.3s（TTFT 约 1.2→3.8s，宽 prefill 切换时 GPU→host
+  同步与槽位迁移落在关键路径），rename 1.7→1.7s，compute-sum 1.5→1.6s；
+  调用均合法。
+- 命中率：test_mtp 路由 pair 命中 56.6%→58.6%（+2pp），拷贝量 8.98→9.01 GB
+  基本持平（clean base 的 CPU 轮次换入也走 side stream，实际已被隐藏）；LRU 把
+  miss 拷贝放进 compute stream 关键路径后换来的命中收益不足以抵消冷启动与切换成本。
+- 另测已有 `--expert-misses staged --expert-dma-share 1`（即时 admit 路线）：
+  首个请求即卡在 decode-ready 1、无输出/无完成（服务线程+图等待死锁），不再
+  采用该路径。
+
+结论：**否决图内 GPU LRU 原型**，代码不合并，生产保持 `--expert-misses mapped`
++ 现有 ExpertTier 轮次/自动缓存。原因是本机 12GB 下缓存槽只覆盖约 31% 专家，
+  在本栈 MTP 验证（一次 pass 多 token、多专家）下 LRU 只多 2pp 命中，却引入每层
+  同步 fill 与请求切换同步开销；Seppia 在 3090 上的 83–91% 命中依赖其更高槽位
+  覆盖/工作负载结构，不能直接迁移到本机生产流量。
+下一步：阶段 3 思考答案预留（`--thinking-answer-reserve` 等价物）。
+
