@@ -764,3 +764,19 @@ KV 131072 rk4v4、state 1070、workspace 877、专家缓存 4439 MiB
 --disk-kv-gib 16 --disk-kv-restore`；部署包 v15 增加 DiskKvPath /
 DiskKvGiB（默认安装目录 disk-kv，16 GiB）并说明磁盘上含对话上下文。
 
+## 第三轮阶段 1：rk2v4-e8 测试（2026-12-22，否决）
+
+按 Seppia seal2 思路测试 NInfer 已有的 `rk2v4-e8`（E8 root 2-bit K + 4-bit V）：
+- 显存：KV runtime 1.90→1.70 GiB，state 1070→880 MiB，workspace 877→861 MiB，
+  专家缓存 4439→4661–4754 MiB（+220~315 MiB）。
+- 速度（两轮基线/候选）：计数 88.2–88.6→84.9–86.4（−3%~−6%，后续同窗
+  质量轮 90.1→84.9，−5.8%）；散文 55.2–55.6→60.0–60.9（+7~9%）；
+  16K needle decode 47.0→48.1，prefill 1113→1099；复制编辑 105–117→106–117
+  持平；工具调用合法但输出形态有变化。
+- 质量（同题 100+100）：GSM8K 96/100→95/100，MMLU 85/100→84/100，
+  16K needle 均正确。
+- 结论：质量代价很小但 KV 只省 0.2 GiB，计数回退超过 2% 验收线，
+  混合收益不达采用标准；**否决，生产保留 rk4v4**。
+- 下一步：阶段 2 偷 Seppia `src/kernels/moe/cache.cu` 的图内 per-expert
+  LRU remap + miss 直入 slot（对比现有 ExpertTier 每 4 pass 轮次 swap）。
+
