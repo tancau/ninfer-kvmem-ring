@@ -842,3 +842,49 @@ DiskKvGiB（默认安装目录 disk-kv，16 GiB）并说明磁盘上含对话上
 - 部署包升级 v16：`config.ps1` 增 `ThinkingAnswerReserve = 512`，`start-qwen4.ps1`
   传递，`auto-setup.ps1` 生成默认值，`README.md` 说明。
 
+## 第三轮阶段 4：弹性 KV VMM / L2 host / DFlash2 调研（2026-12-22）
+
+### 弹性 KV VMM 与 KV 借给专家缓存（最值得做的后续工程）
+- 现状：Qwen4 `allocate_attention_state` 按 `max_context=131072` 一次性 `DeviceBuffer`
+  分配每层 paged KV 平面（rk4v4 runtime **1.90 GiB**，state 1070 MiB 还包含按
+  `max_context/indexer_compress_ratio` 预分配的 indexer pooled keys 等），与当前上下文
+  实际占用无关。NInfer 已有成熟 VMM 积木：`GrowableRegion`（固定 VA、按 granule
+  映射/解除映射）、`EvictableKVPool`、`KvExpertLoan`（把空闲 KV 页借给弹性专家缓存，
+  KV 需要时召回）、`ExpertDeliveryOptions::elastic`，但只在 Qwen3.5/3.6 program
+  （`qwen3_5/program/program_impl.cpp`）、Flint、Gemma4 executor 中使用；Qwen4 完全
+  没有接 `KvExpertLoan` / elastic cache，专家缓存仍是普通 `DeviceBuffer` 槽 + `ExpertCache`。
+- 收益估算：rk4v4 131K KV 1.90 GiB ≈ 15.2 KiB/token。4K 上下文仅用约 60 MiB
+  （可释放 ~1.84 GiB）、16K ~250 MiB（~1.65 GiB）、32K ~500 MiB（~1.40 GiB）、
+  64K ~1.0 GiB（~0.9 GiB）。当前专家缓存 4.44 GiB / 3896 slots，若典型 16–32K 会话
+  把空闲 KV 借给专家缓存可多 ~0.9–1.4 GiB 槽位（+20–30%），直接抬专家命中，且是
+  Seppia 在 12–16 GiB 卡上做到 280–470 tok/s 的关键结构之一。
+- 改造点与风险：1) Qwen4 的 KV 平面与 indexer pooled keys 改为固定 VA 的
+  `GrowableRegion`/`EvictableKVPool`，按写入位置按 granule 映射（CUDA Graph 捕获的
+  指针/block table 地址保持稳定）；2) Qwen4 专家缓存改成可收缩的弹性格：槽落在
+  growable region，KV 需要 granule 时先逐出/搬回 host tables 再解除映射；需要把
+  `KvExpertLoan` 的 `grow/shrink` 回调接到 `ExpertCache`（并复刻 reclaim/give_back
+  的宽 prefill 槽池交互）；3) 131K 满上下文时 KV 最终要占满 1.9 GiB，专家槽必须
+  能无损让出，不能 OOM；4) Windows WDDM 下 VMM 粒度/预留与 `cudaMemGetInfo` 的
+  现有 auto 缓存预算（`kMargin=1536 MiB`）需重新校准。属于多日工程，不建议直接改
+  生产，建议先做独立 8092 原型 + 16K/32K/128K needle 与复制编辑/计数 A/B。
+
+### L2 pinned host KV / 会话停车
+- Qwen4 已有 `--disk-kv-path 16G --disk-kv-restore` 磁盘会话水合（16K 重启 TTFT
+  12.25s→2.29s），上下文缓存日志仍显示 `host 0 states, 0 B KV`（生产 `--host-cache-mib
+  512` 主要被其他缓存路径占用，Qwen4 会话快照实际走磁盘）。可做的是把结果快照按
+  Seppia 的 L2 pinned host slab 停放，省一次 NVMe 读；但 Windows WDDM 对 pinned host
+  内存上限更严（Seppia README 建议 32GB+ Linux / 48–64GB Windows，且专家权重已 pin
+  约 16 GiB），本机 12GB 场景收益仅冷重启几秒级，优先级低于弹性 KV；先不改。
+
+### DFlash2
+- NInfer 已有 DFlash2 权重加载/执行（`qwen3_5/load/dflash2.cpp`、`SpeculativeBackend::
+  DFlash2`、KVMem 也支持单卡 DFlash2），但 Qwen4 核在 `qwen4_exp_core.cpp` 明确只允许
+  `--spec mtp`（“drafts with its MTP block only”），没有 Qwen4-exp 目标模型适配器和
+  本机 DFlash2 drafter 权重；Qwen4 的 hyper-connection/多流栈 + MTP 图捕获也需重做。
+  DFlash2 权重会进一步挤占 12GB 下的专家缓存，且当前 MTP（4 draft + adaptive +
+  ngram lookup）短文本已 ~60–70 tok/s，先作为远期选项，不启动移植。
+
+### 结论
+- 阶段 4 不直接改生产；首选后续预研排序：1) 弹性 KV VMM + `KvExpertLoan` 借槽给
+  Qwen4 专家缓存；2) L2 host KV 停车（低优先级）；3) DFlash2（远期/需外部权重）。
+
