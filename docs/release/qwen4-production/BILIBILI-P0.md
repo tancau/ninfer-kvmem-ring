@@ -30,7 +30,7 @@
 ## 链接
 
 - 代码：https://github.com/tancau/ninfer-kvmem-ring/tree/qwen4-moe-tier0
-- 一键部署包 v10：https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v15.zip
+- 一键部署包 v16：https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v16.zip
 - 本视频源文件：https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-p0-optimization.mp4
 
 ## 标签

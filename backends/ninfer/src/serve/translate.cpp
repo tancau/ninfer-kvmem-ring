@@ -448,6 +448,14 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     if (semantics.enable_thinking != false) {
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
+        // Reserve answer room only when the client left the thinking budget to the server.
+        if (!request.thinking_budget && server.thinking_answer_reserve > 0 && request.max_tokens > 0) {
+            const auto max_new = static_cast<std::uint32_t>(request.max_tokens);
+            const std::uint32_t scaled =
+                std::max(std::min<std::uint32_t>(64, max_new / 2), max_new / 3);
+            options.execution.thinking.answer_reserve =
+                std::min(server.thinking_answer_reserve, scaled);
+        }
         // Constrained requests too: the guard's control span goes through the same grammar-checked
         // path a reached thinking budget uses.
         options.execution.thinking.loop = server.reasoning_loop;

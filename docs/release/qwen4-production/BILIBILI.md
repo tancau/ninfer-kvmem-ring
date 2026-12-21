@@ -16,7 +16,7 @@
 ## 下载
 
 - 一键部署包（自动拉源码、编译、下载模型、转换、启动）：
-  `https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v15.zip`
+  `https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v16.zip`
 - 完整代码：
   `https://github.com/tancau/ninfer-kvmem-ring/tree/qwen4-moe-tier0`
 - 本视频与封面：

@@ -111,6 +111,9 @@ struct ThinkingControlOptions {
     // Effective thinking budget derived from capacity and control requirements.
     // When omitted, defaults to budget.
     std::optional<std::uint32_t> effective_budget;
+    // Output tokens kept for the final answer when the client set no explicit thinking budget.
+    // Zero leaves the capacity math unchanged.
+    std::uint32_t answer_reserve = 0;
     // Whether canonical early-close guidance and control tokens can be inserted.
     bool early_close_available = true;
     ReasoningLoopAction loop   = ReasoningLoopAction::Off;

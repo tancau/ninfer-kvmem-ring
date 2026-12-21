@@ -164,6 +164,9 @@ struct ServeOptions {
     // Empty means no default; otherwise it names an entry of `grafts`.
     std::string default_graft;
     std::optional<std::uint32_t> default_thinking_budget;
+    // --thinking-answer-reserve N: when a request has no explicit thinking budget, keep at least
+    // min(N, max(min(64, max_tokens/2), max_tokens/3)) output tokens for the final answer.
+    std::uint32_t thinking_answer_reserve = 0;
     // --reasoning-loop off|stop|conclude: the reasoning-loop guard for every thinking request,
     // constrained ones included (off by default).
     ninfer::ReasoningLoopAction reasoning_loop = ninfer::ReasoningLoopAction::Off;

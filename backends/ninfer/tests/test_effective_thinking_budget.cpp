@@ -272,6 +272,26 @@ int test_apply_to_request_options() {
         failures += check(options.effective_budget == 100 && options.early_close_available,
                           "bare-close template changed the budget");
     }
+    // Answer reserve caps the thinking budget so close control and the reserved answer fit.
+    {
+        ThinkingControlOptions options{.budget = 100, .answer_reserve = 20};
+        apply_effective_thinking_budget(options, 110, control_tokens);
+        failures += check(options.effective_budget == 62 && options.early_close_available,
+                          "answer reserve did not cap the thinking budget to C - R - A");
+    }
+    {
+        ThinkingControlOptions options{.budget = 100, .answer_reserve = 512};
+        apply_effective_thinking_budget(options, 4096, control_tokens);
+        failures += check(options.effective_budget == 100 && options.early_close_available,
+                          "ample capacity with an answer reserve changed the budget");
+    }
+    // No room for both close control and a full reserve: the existing capacity rule applies.
+    {
+        ThinkingControlOptions options{.budget = 100, .answer_reserve = 20};
+        apply_effective_thinking_budget(options, 40, control_tokens);
+        failures += check(options.effective_budget == 12 && options.early_close_available,
+                          "capacity below R + A did not fall back to C - R");
+    }
     return failures;
 }
 

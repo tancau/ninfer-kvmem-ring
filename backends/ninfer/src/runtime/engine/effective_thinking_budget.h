@@ -16,21 +16,32 @@ struct EffectiveThinkingBudget {
 // B: requested thinking budget
 // C: remaining output capacity (see effective_output_capacity)
 // R: required tokens for early close (thinking_control_tokens.size() + 1)
+// A: answer tokens to keep after thinking closes (0: no reserve)
 //
-// Cases:
+// Cases without a reserve:
 // 1. C <= B or C - B >= R: B, available (unchanged behavior).
 // 2. C > R (and C - B < R): C - R, available. This always lowers B.
 // 3. C <= R (and C > B): B unchanged, not available, so thinking runs to the output limit
 //    with no control insertion.
+// With A > 0 and C > R + A, the effective budget is additionally capped at C - R - A, so the
+// close control still fits and at least A tokens remain for the final answer.
 [[nodiscard]] constexpr EffectiveThinkingBudget
-effective_thinking_budget(std::uint32_t B, std::uint32_t C, std::uint32_t R) noexcept {
-    if (C <= B || C - B >= R) {
-        return {.effective_budget = B, .early_close_available = true};
+effective_thinking_budget(std::uint32_t B, std::uint32_t C, std::uint32_t R,
+                          std::uint32_t A = 0) noexcept {
+    EffectiveThinkingBudget out{.effective_budget = B, .early_close_available = true};
+    if (!(C <= B || C - B >= R)) {
+        if (C > R) {
+            out.effective_budget = C - R;
+        } else {
+            out.early_close_available = false;
+        }
     }
-    if (C > R) {
-        return {.effective_budget = C - R, .early_close_available = true};
+    if (A > 0 && C > R && C - R > A) {
+        const std::uint32_t cap = C - R - A;
+        if (cap < out.effective_budget) { out.effective_budget = cap; }
+        out.early_close_available = true;
     }
-    return {.effective_budget = B, .early_close_available = false};
+    return out;
 }
 
 // C: the output a request can still produce, bounded by its limit and by the context window left
@@ -47,8 +58,8 @@ constexpr void apply_effective_thinking_budget(ThinkingControlOptions& thinking,
                                                std::uint32_t capacity,
                                                std::uint32_t control_token_count) noexcept {
     if (!thinking.budget.has_value()) { return; }
-    const EffectiveThinkingBudget effective =
-        effective_thinking_budget(*thinking.budget, capacity, control_token_count + 1U);
+    const EffectiveThinkingBudget effective = effective_thinking_budget(
+        *thinking.budget, capacity, control_token_count + 1U, thinking.answer_reserve);
     thinking.effective_budget      = effective.effective_budget;
     thinking.early_close_available = effective.early_close_available;
 }

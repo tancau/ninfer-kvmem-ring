@@ -819,3 +819,26 @@ DiskKvGiB（默认安装目录 disk-kv，16 GiB）并说明磁盘上含对话上
   覆盖/工作负载结构，不能直接迁移到本机生产流量。
 下一步：阶段 3 思考答案预留（`--thinking-answer-reserve` 等价物）。
 
+## 第三轮阶段 3：思考答案预留 `--thinking-answer-reserve`（2026-12-22，已上线）
+
+新增 `--thinking-answer-reserve N`（默认 0 保持旧行为；生产开启 512）：
+- 仅当请求未显式设置 `thinking_budget` 时生效，按 Seppia 公式预留答案：
+  `A = min(N, max(min(64, max_tokens/2), max_tokens/3))`。
+- `apply_effective_thinking_budget` 在原有容量规则之上，当 `C > R + A` 时把有效思考
+  预算截到 `min(原有效预算, C - R - A)`（C 剩余输出容量、R 关闭控制 token 数、A 答案
+  预留）；显式 budget 请求不变，短/正常请求不受影响。
+- 8092 对照（同参数 default-thinking-budget 8192 / reasoning-loop conclude）：
+  - 行程题要求最终只输出 `ANSWER: HH:MM`，`max_tokens=512`：
+    base `finish=length out=512 think=512`，无 ANSWER（思考吃光预算截断）；
+    reserve `finish=stop out=351 think=341 content="ANSWER: 14:29"`。
+  - 同题 `max_tokens=384`：base length 384/think384 无答案；reserve stop 265/think255
+    `content="ANSWER: 12:57"`（答案完整；预算过小导致算错，说明小预算仍需合理）。
+  - copyedit `max_tokens=1024`：base length 1024/think1024 截断在 `result_40`；
+    reserve think682、总输出1024，留出约 341 tokens 给答案区（仍 length，因为完整
+    60 行代码超出 1024 总预算，但不再全部耗在思考里）。
+  - 短请求（sign_768）base/reserve 输出一致（finish=stop out=33）。
+- 生产 `Start-Qwen4-Prod.ps1` 加 `--thinking-answer-reserve 512`；重启后
+  8082/8081/8080 全 200，`/v1/models` args 确认含该参数。
+- 部署包升级 v16：`config.ps1` 增 `ThinkingAnswerReserve = 512`，`start-qwen4.ps1`
+  传递，`auto-setup.ps1` 生成默认值，`README.md` 说明。
+
