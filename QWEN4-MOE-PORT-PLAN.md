@@ -1096,3 +1096,58 @@ prefix context cache（`reusable = identity.reusable && !media`），留待后�
 上线：源码合入并重编 `ninfer-serve.exe`；生产重启后验证 8082/8081/8080 全 200
 （含旧磁盘缓存扫描兼容）。无需新增参数。
 
+## 第三轮阶段 8：MTP block 纳入 slot pool（2026-12-22，否决）
+
+思路：MTP catch-up 的宽调用（t=256）此前被 `index < layers.size()` 排除在 slot pool
+之外，只在 host banks 上做 wide 调用；尝试把 MTP 层纳入 slot pool 分配/预取/双缓冲，
+并在 `forward_span` 的 MTP catch-up 循环用 `span_hold` 跨 chunk 复用其 pool 缓存。
+
+同窗口 8092 配对（base=阶段 7 `15b6abf4` 干净构建，cand=slot pool 原型；输出 content/
+reasoning 哈希 6/6 完全一致）：
+- 启动：workspace 877→**894 MiB**（pool 宽度含 MTP 层），expert cache 4532→4422 MiB
+  （候选早运行约 2 分钟，桌面占用差异混入），free 718→651 MiB。
+- 媒体 prompt 预填（prompt_ms）：small 104 547→663ms（该尺寸未走 pool，窗口噪声），
+  large 920 943→934ms（+0.9%），longtext 2901 2318→2260ms（+2.6%），describe 915
+  894→892ms（+0.2%），describe_long 919 934→929ms（+0.6%），multi 986 1020→980ms
+  （+4.0%）。
+- 结论：收益仅 0-4% 处于噪声级，低于采用标准；额外复杂度、+17 MiB workspace，且
+  可能挤压 expert cache。**否决，已回退**；原型 patch 存 temp
+  `qwen4-link/mtp-slot-pool-rejected.patch`。
+
+## 第三轮阶段 9：媒体前缀缓存扩展——后缀含新媒体/共享文本前缀（2026-12-22，已上线）
+
+问题：阶段 7 要求缓存前缀已包含全部媒体 span（`media_prefix_complete`），所以每轮附带
+新图片的对话、以及“长系统提示文本前缀已缓存 + 新图片请求”仍全部 miss；`set_media`
+也要求 sequence.position==0。
+
+改动：
+- `Executor::set_media`（`executor.cpp/.h`）允许在恢复前缀的位置 L>0 调用（仅要求
+  L <= prompt token 数）；Vision tower 编码 prompt 的全部媒体项，建立全 prompt 的
+  `media_columns`/`media_rope`；后缀预填按绝对位置取 Vision embedding 与三轴 mRoPE，
+  MTP catch-up 用同一全 prompt media_rope 与 shift 后 vision_runs。
+- `qwen4_exp_core.cpp`：`find_stored` 不再要求前缀含全部媒体，只校验 token 前缀和
+  `prefix_media_key(prompt, L)`（前缀所含媒体的内容摘要/布局一致）；`Request::media_staged`
+  控制首步：恢复前缀且所有媒体 span 都在前缀内→跳过 `set_media`（阶段 7 路径）；恢复
+  纯文本前缀或含旧图前缀而后缀带新图→在 L 处调用 `set_media`。`media_key` 仍拒绝
+  同 token 异图的状态复用。
+- 无需新增启动参数。
+
+验证（8092 候选二进制，request log 字段）：
+- 阶段 7 回归：同图 turn1 prompt 920 hit0 → 文本追问 turn2 prompt 983 hit **916** /
+  computed 67，path `private_turn_closure`，vision 0，TTFT 0.33s、wall 0.66s，答 Yes。
+- 旧图+新图后缀：red turn1 → turn2 同对话追加蓝圈图问题（prompt 1866）：hit **916**，
+  computed 950，path `private_turn_closure`，vision 0.33s（编码新旧两图），prefill
+  1.18s，wall 2.02s，MTP accepted 29/37，decode 95.5 tok/s，答案 **Blue** 正确。
+- 共享系统文本前缀+新图：先文本请求（长 system+短 user，prompt 522）hit0；再发同
+  system+蓝圈图媒体请求（prompt 1413）：hit **506**，computed 907，path
+  **`shared_stable_prefix`**，vision 0.17s（只编码新图），prefill 0.96s，答案 Blue 正确。
+- 安全：fresh blue-only prompt 920（同 token 异图）hit 0，答 Blue，无串图。
+- 同二进制 `--no-prefix-reuse` 对照：6 个请求的 content 全部一致；文本追问 turn2
+  prompt_ms 962→328ms、TTFT 0.96→0.33s、wall 1.40→0.66s；旧图+新图 red_then_blue
+  prompt_ms 1639→1182ms、TTFT 1.77→1.32s、wall 2.44→2.02s；共享系统前缀+新图
+  sys_media_blue prompt_ms 1464→958ms、TTFT 1.46→0.96s、wall 1.78→1.27s；
+  blue_only 与 sys_text 均 hit 0、时延一致。
+
+上线：源码合入并重编 `ninfer-serve.exe`；生产以新二进制重启并验证
+8082/8081/8080 全 200。无需新增参数；阶段 7 的媒体 key、磁盘 tier 与旧缓存兼容不变。
+

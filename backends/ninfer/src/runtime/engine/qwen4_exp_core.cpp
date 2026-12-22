@@ -496,6 +496,7 @@ struct Qwen4ExpCore::Request {
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
     bool media              = false; // images or video: encoded at the prompt's first chunk
+    bool media_staged       = false; // media embeddings staged for this prefix or its suffix
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
@@ -1166,7 +1167,6 @@ struct Qwen4ExpCore::Impl {
             if (drafting && !stored[i].header.mtp_follows) { continue; }
             const std::uint32_t length = prefix_reuse(stored[i].tokens, prompt, whole);
             if (length <= best.second) { continue; }
-            if (!media_prefix_complete(prompt_data, length)) { continue; }
             if (stored[i].media_key != prefix_media_key(prompt_data, length)) { continue; }
             best = {i, length};
         }
@@ -1525,6 +1525,10 @@ struct Qwen4ExpCore::Impl {
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
+        // A reused prefix that already contains every media token of the prompt needs no Vision
+        // stage; a suffix with media (or a fresh prompt) stages the prompt's media before its
+        // first suffix chunk.
+        r.media_staged = r.media && reused > 0 && media_prefix_complete(prompt_data, reused);
         skip_drafter(r);
         if (r.media && prompt_n > kMediaDraftMaxPrompt && drafts_for(r)) {
             instance.executor->stop_drafting(s);
@@ -1931,6 +1935,8 @@ struct Qwen4ExpCore::Impl {
                     slot.anchor.clear();
                     r.reuse_path = path;
                     r.reused = r.prefilled = from_store;
+                    r.media_staged =
+                        r.media && media_prefix_complete(prompt_data, from_store);
                     instance.executor->set_rope_delta(r.slot, prompt_data.rope_delta);
                     skip_drafter(r);
                     if (r.media && prompt_n > kMediaDraftMaxPrompt && drafts_for(r)) {
@@ -1945,9 +1951,10 @@ struct Qwen4ExpCore::Impl {
             branch_step(request);
             return;
         }
-        if (r.media && r.prefilled == 0) {
+        if (r.media && !r.media_staged) {
             // The tower's embeddings stay until another prompt's media replace them; prompts
-            // prefill one at a time, so this one is done first.
+            // prefill one at a time, so this one is done first. A restored text prefix may have
+            // media only from the prompt's suffix on; set_media starts scattering there.
             const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             const auto& vision = *instance.model->vision_config();
             const auto control = models::qwen3_5::build_vision_control(
@@ -1960,6 +1967,7 @@ struct Qwen4ExpCore::Impl {
             const auto vision_start = Clock::now();
             executor.set_media(r.slot, items, data.positions, data.rope_delta);
             r.vision_seconds = seconds(vision_start, Clock::now());
+            r.media_staged = true;
         }
         const std::uint32_t n = prompt_step_tokens(r);
         if (opens_branches(r, n)) {

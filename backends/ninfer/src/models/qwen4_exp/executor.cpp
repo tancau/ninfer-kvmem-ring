@@ -1275,8 +1275,8 @@ struct Executor::Impl {
             throw std::invalid_argument("the model was loaded without its Vision tower");
         }
         SequenceState& sequence = sequences.at(s);
-        if (sequence.position != 0) {
-            throw std::invalid_argument("qwen4_exp: media start a prompt at position zero");
+        if (sequence.position > rope_positions.size() / 3) {
+            throw std::invalid_argument("qwen4_exp: media positions end before the sequence position");
         }
         if (rope_positions.empty() || rope_positions.size() % 3) {
             throw std::invalid_argument("qwen4_exp: RoPE positions must cover three axes");

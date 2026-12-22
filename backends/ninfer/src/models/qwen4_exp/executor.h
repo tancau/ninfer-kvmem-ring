@@ -221,12 +221,12 @@ public:
     // Sets the sequence's post-prompt RoPE offset (nonzero for a media prompt), used when a state
     // restored from a media prompt's cached prefix continues with text-only tokens.
     void set_rope_delta(std::uint32_t sequence, std::int32_t delta);
-    // Vision: encodes the media of the prompt the (just reset) sequence prefills next, whose image
-    // and video tokens then take the items' merged embeddings in place of the token embedding.
-    // `rope_positions` holds the prompt's three RoPE position axes, axis-major [3, tokens]; every
-    // later position rotates at its index plus `rope_delta`. The embeddings are kept until another
-    // sequence's media replace them, so the prompt must be prefilled before that. Returns once the
-    // tower has run.
+    // Vision: encodes the media of the prompt the sequence is prefilling next (from its current
+    // position, zero or after a restored text prefix), whose image and video tokens then take the
+    // items' merged embeddings in place of the token embedding. `rope_positions` holds the prompt's
+    // three RoPE position axes, axis-major [3, tokens]; every later position rotates at its index
+    // plus `rope_delta`. The embeddings are kept until another sequence's media replace them, so
+    // the prompt must be prefilled before that. Returns once the tower has run.
     void set_media(std::uint32_t sequence, std::span<const MediaItem> items,
                    std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
     [[nodiscard]] bool vision() const noexcept;
