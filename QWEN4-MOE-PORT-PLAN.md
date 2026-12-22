@@ -1241,3 +1241,43 @@ reasoning 哈希 6/6 完全一致）：
 上线：源码合入并重编 `ninfer-serve.exe`；生产配置 1536 与部署包同步；生产重启后验证
 8082/8081/8080 全 200 与看板 8099 实时刷新。
 
+## 第三轮阶段 12：KV cache 切换 NVFP4（2026-12-22，已上线）
+
+背景：用户决定只把 KV cache 做 NVFP4 量化，权重保持 IQ3_XXS。Qwen4-exp 的通用 KV 路径
+已支持 `KvCacheStorage::Nvfp4Group16`（head_dim 256），无需改代码，直接 `--kv-dtype nvfp4`。
+
+显存/布局（8092 启动日志）：
+- NVFP4 每 token 每头：K/V 各 `128 B codes + 16 B E4M3 G16 scales` = 288 B/head；
+  rk4v4 为 K 136 B + V 144 B = 280 B/head，因此 NVFP4 略大。
+- state 1070→1094 MiB，workspace 877→879 MiB，KV runtime 1.90→1.93 GiB，
+  expert cache 4626→4600 MiB（free 窗口 705 vs 754 MiB，自动缓存随窗口波动）。
+- `--host-cache-mib 1536` 仍能容纳单张最大上下文媒体镜像（约 1.1 GiB）。
+
+同窗口配对 A/B（8092 同二进制 `38a1494e`，rk4v4 vs nvfp4）：
+- 计数：92.0→92.4（+0.4%），MTP 97.7%→98.6%。
+- 散文：65.3→59.7（−8.6%，MTP 接受率 54.4%→50.1%；另一轮 63.6→61.5，−3.3%），
+  短样本/量化后草稿接受率轨迹有差异。
+- 16K needle：decode 52.8→55.3（+4.7%），prefill 1147 持平，needle 判定均正确。
+- copyedit：113.3/118.7→112.9/118.1（约 −0.4%，持平）。
+- 工具调用：三题均合法（find-cache/rename/compute-sum）。
+- 质量门（生产配置 8092，nvfp4 KV）：
+  - GSM8K 100：**98/100 = 98.0%**（rk4v4 基线 96/100；misses 12/87）。
+  - MMLU 100：**89/100 = 89.0%**（rk4v4 基线 85/100；misses 7/10/24/27/34/40/47/62/63/89/92）。
+  - HumanEval-30（seed 42 子集）：**30/30 = 100.0%**（162s，全部通过）。
+- 结论：按用户决定采用 NVFP4 KV。质量门优于 rk4v4（+2/+4），计数/复制编辑/needle
+  持平或略升；代价是 KV runtime +30 MiB、prose MTP 接受率略低；模型权重未改动。
+
+变更：
+- 生产脚本 `Start-Qwen4-Prod.ps1`：`--kv-dtype rk4v4 → nvfp4`。
+- 部署包 config.ps1/auto-setup.ps1/README.md 的 `KvDtype` 默认改 `nvfp4`，生成
+  `qwen4-oneclick-deploy-v18.zip`，BILIBILI 链接更新到 v18。
+- 看板配置快照/质量卡/时间线更新为 nvfp4 与 98/89，部署包版本 v18。
+- 磁盘上下文缓存按 kv dtype 分 profile 目录：旧 rk4v4 缓存（7.75 GiB）保留但不再命中，
+  新 nvfp4 profile 目录首次启动为空，后续按需生成。
+
+上线：生产重启后验证 8082/8081/8080 全 200，日志 capacity 为 nvfp4 / runtime 1.93 GiB；
+媒体缓存实测：首次红圈大图 prompt 920 hit0（content 含 `Red`）；同对话追加蓝圈新图
+prompt 1862，hit **916** / computed 946，path `private_turn_closure`，vis 0.17s，
+TTFT 1.19s，MTP accepted 30/32；fresh 蓝圈请求 content 含 `Blue` 正确。磁盘缓存按
+kv dtype 分 profile，新 nvfp4 目录首次为空、按需生成；旧 rk4v4 缓存保留但不命中。
+
