@@ -45,6 +45,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <numeric>
@@ -742,6 +744,11 @@ struct Executor::Impl {
     DeviceBuffer span_ids, span_weights, span_shared, span_y;
     // A span's chunk before its last runs a layer's experts: the pool keeps that layer's experts.
     bool span_hold = false;
+    // Q4_PREFILL_PROFILE: per-span CUDA event timings of attention, experts and the rest.
+    bool prefill_profile = false;
+    std::vector<cudaEvent_t> span_events;
+    double profile_att_ms = 0.0, profile_moe_ms = 0.0, profile_total_ms = 0.0;
+    std::uint32_t profile_spans = 0, profile_tokens = 0;
 
     // Vision (a model loaded with its tower), on rank 0 beside the token embedding: the encoder's
     // workspace, whose handoff region receives one item at a time, and the merged embeddings of
@@ -758,6 +765,7 @@ struct Executor::Impl {
             options.max_context == 0) {
             throw std::invalid_argument("qwen4_exp executor: chunk must be in [1, 4096]");
         }
+        prefill_profile = std::getenv("Q4_PREFILL_PROFILE") != nullptr;
         if (options.ngram) {
             table = std::make_unique<NgramTableReader>(options.ngram->layout, options.ngram_read);
         }
@@ -927,6 +935,12 @@ struct Executor::Impl {
             }
             for (cudaEvent_t copied : prefetches[r].copied) {
                 if (copied != nullptr) { cudaEventDestroy(copied); }
+            }
+        }
+        if (!span_events.empty()) {
+            RankBinding bind(device, 0);
+            for (cudaEvent_t event : span_events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
             }
         }
     }
@@ -3176,6 +3190,14 @@ struct Executor::Impl {
         settle_routes();
         forget_prefetches();
         place_pools(true);
+        const bool profile = prefill_profile;
+        if (profile && span_events.empty()) {
+            span_events.assign(3 * layers.size() + 2, nullptr);
+            for (cudaEvent_t& event : span_events) { CUDA_CHECK(cudaEventCreate(&event)); }
+        }
+        const auto ev = [&](std::size_t index) { return span_events[index]; };
+        if (profile) { CUDA_CHECK(cudaEventRecord(ev(0), st)); }
+        bool span_profiled = false;
         float* const own_stack = rank.stack;
         // The chunks' inputs, staged one after another as forward() stages them, kept in the
         // span planes; their embeddings start their stacks. The span's n-gram rows are read in
@@ -3239,6 +3261,7 @@ struct Executor::Impl {
             for (std::size_t i = 0; i < layers.size(); ++i) {
                 const LayerPlan& plan = layers[i];
                 LayerState& state     = sequence.layers[i];
+                if (profile) { CUDA_CHECK(cudaEventRecord(ev(1 + 3 * i), st)); }
                 if (plan.ple && !rows_waited) {
                     await_rows(rank);
                     CUDA_CHECK(cudaMemcpyAsync(span_rows.p, span_host_rows->data(),
@@ -3297,6 +3320,7 @@ struct Executor::Impl {
                             &inject, st);
                     }
                 }
+                if (profile) { CUDA_CHECK(cudaEventRecord(ev(1 + 3 * i + 1), st)); }
                 for (std::size_t k = 0; k < chunks;) {
                     const std::size_t last = group_end(k, chunks, n, c);
                     const auto t = static_cast<std::int32_t>(std::min(last * c, n) - k * c);
@@ -3326,6 +3350,7 @@ struct Executor::Impl {
                     }
                     k = last;
                 }
+                if (profile) { CUDA_CHECK(cudaEventRecord(ev(1 + 3 * i + 2), st)); }
             }
             span_hold   = false;
             rank.mixed  = own_mixed;
@@ -3358,12 +3383,50 @@ struct Executor::Impl {
                 // The next pass's MTP cells start from the last chunk's stack, which it copied.
             }
             retire_media(sequence);
+            if (profile) {
+                CUDA_CHECK(cudaEventRecord(ev(3 * layers.size() + 1), st));
+                span_profiled = true;
+            }
         } catch (...) {
             rank.stack  = own_stack;
             rank.mixed  = own_mixed;
             rank.inject = own_inject;
             span_hold   = false;
             throw;
+        }
+        if (profile && span_profiled) {
+            const cudaEvent_t end = ev(3 * layers.size() + 1);
+            CUDA_CHECK(cudaEventSynchronize(end));
+            float total_ms = 0.0F, att_ms = 0.0F, moe_ms = 0.0F, gdn_ms = 0.0F, qsa_ms = 0.0F;
+            CUDA_CHECK(cudaEventElapsedTime(&total_ms, ev(0), end));
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                float ms = 0.0F;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev(1 + 3 * i), ev(1 + 3 * i + 1)));
+                att_ms += ms;
+                if (layers[i].gdn) { gdn_ms += ms; } else { qsa_ms += ms; }
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev(1 + 3 * i + 1), ev(1 + 3 * i + 2)));
+                moe_ms += ms;
+            }
+            profile_att_ms += att_ms;
+            profile_moe_ms += moe_ms;
+            profile_total_ms += total_ms;
+            ++profile_spans;
+            profile_tokens += static_cast<std::uint32_t>(n);
+            std::fprintf(stderr,
+                         "[prefill] span tokens=%zu total=%.1fms att=%.1fms (gdn=%.1f qsa=%.1f) "
+                         "moe=%.1fms other=%.1fms\n",
+                         n, total_ms, att_ms, gdn_ms, qsa_ms, moe_ms, total_ms - att_ms - moe_ms);
+            if (next.empty()) {
+                std::fprintf(stderr,
+                             "[prefill] TOTAL spans=%u tokens=%u total=%.0fms att=%.0fms "
+                             "moe=%.0fms other=%.0fms\n",
+                             profile_spans, profile_tokens, profile_total_ms, profile_att_ms,
+                             profile_moe_ms,
+                             profile_total_ms - profile_att_ms - profile_moe_ms);
+                profile_att_ms = profile_moe_ms = profile_total_ms = 0.0;
+                profile_spans = profile_tokens = 0;
+            }
+            std::fflush(stderr);
         }
         rank.stack = own_stack;
     }

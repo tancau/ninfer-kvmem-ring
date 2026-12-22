@@ -1355,3 +1355,62 @@ host 预算（1536 MiB）只能放一张约 0.85 GiB 的最大镜像，多会话
 
 生产恢复与对应关系：生产 nvfp4 profile 的镜像尺寸与 rk4v4 略有差异（约 +3%），但读取
 路径相同；host 命中路径未变（0.032s h2d）；媒体缓存/质量门不受影响。
+
+## 第三轮阶段 15：>100K 媒体预填 profiling 与候选优化（2026-12-23，候选否决）
+
+背景：阶段 11 的 >100K 媒体 prompt 首轮预填约 81–82s（~1.25k tok/s），是单请求最长
+延迟；阶段 12 切 NVFP4 KV 后首轮仍需约 81s。本轮先在 8092 做分段 profiling，再测候选。
+
+profiling（`Q4_PREFILL_PROFILE=1`，CUDA events 每 span 计 attention/GDN、MoE、其他）：
+- 8092 nvfp4、`--prefill-chunk 256`、102,769-token 媒体 prompt（long-messages-98k + 红圈大图）：
+  prefill **80.3–81.3s**（1255–1274 tok/s），51 个 span（50×2048 + 363）。
+- 分项（80.3s 口径）：**GDN 26.1s（32.5%）**、**QSA 32.5s（40.5%）**、**MoE+专家拷贝
+  21.5s（26.8%）**、其他 0.2s；attention/GDN 合计 73.0%。
+- 随上下文变化：每 span GDN ~500ms 基本恒定；QSA 从 span0 311ms（≤512 blocks 走快路径）
+  升到 span49 **810ms**（indexer select 的 4 遍直方图/压缩随 blocks 线性增长）；
+  MoE ~425ms/span 恒定（专家池拷贝与计算已被双缓冲/热缓存大部分掩盖）。
+
+候选 1：`--prefill-chunk 512`（span 4096，专家拷贝次数减半）：
+- prefill 77.32s vs 81.87s（**−4.5s / −5.6%**），TTFT 77.55 vs 82.11s；
+- 代价：workspace 879→1439 MiB（+560），KV runtime 1.93→2.47 GiB，expert cache
+  4553→3946 MiB（−607），free 750→762；收益仅 5% 且长期 decode 缓存缩水。
+- **否决**：显存代价过大，且阶段 2 文本 A/B 已验证无净收益。
+
+候选 2：QSA indexer select 压缩阶段加速（`qsa_indexer.cu`）：
+- 把每 512 blocks 两次 `cub::BlockScan` 的有序压缩改为 warp 连续分段 + ballot/popc +
+  16 个 warp 计数扫描；保持输出升序与并列取低 block 的精确语义。
+- 正确性：`qsa_indexer` 单元测试（FP64 oracle、ties、147500 capacity、CUDA Graph 重放）
+  **PASS**。
+- 性能（8092 同配置 profile）：QSA 32.2s vs 32.5s，总 prefill 80.0s vs 80.3s，差异
+  在单次噪声内；说明 select 主导部分是 4 遍直方图与 scoring，不是压缩扫描。
+- **否决并回退**（patch 存临时目录 `qsa-select-compaction-rejected.patch`，未提交）。
+
+结论：当前 >100K 预填瓶颈是 73% 的 attention/GDN/QSA 计算与 27% MoE（主要是计算，
+不是专家拷贝）；低风险的 span/chunk 参数和 select 压缩无实质收益。进一步提速需要重构
+QSA indexer 评分/选择或 GDN/MoE 内核，属于高风险大工程，暂不投入。保留默认关闭的
+`Q4_PREFILL_PROFILE` 分段 profiling 以便后续复测。
+
+## 第三轮阶段 16：Qwen4 权重 NVFP4 可行性 spike（2026-12-23，只读调研，不启动实现）
+
+1. 官方 checkpoint：`nvidia/Qwen4-35B-A3B-NVFP4` 为 W4A4 routed experts + FP8 ngram +
+   BF16 其余（46.88GB，Blackwell/vLLM 官方口径，48GB+ 显存目标）。
+2. 量化位宽：当前生产 IQ3_XXS 为 `gguf_iq3_xxs` block 256 / 98B = **3.0625 bpw**；
+   NVFP4 为 4 bit + E4M3 group-16 scale（0.5 bit）= **4.5 bpw**，权重体积/主机内存/
+   H2D 拷贝量约 **+47%**。本机 32GB RAM + 12GB GPU 走 host-resident 专家，权重更大
+   直接恶化内存余量与 PCIe 拷贝（预填 MoE 已占 27%）。
+3. 硬件：NInfer 的 NVFP4 A4 内核要求 sm_100a/sm_120a（运行时错误
+   `NVFP4 A4 execution requires an sm_120a GPU`）；RTX 3060 为 sm86，无原生 FP4
+   tensor core。A16 权重路径在 sm86 只有软件 codec 回退（逐元素 dequant），无法获得
+   FP4 算力收益。
+4. 运行时缺口：Qwen4-exp 的 `ExpertTable` 只接受 GGUF block banks（`make_table` 检查
+   `is_gguf`），`bind_moe` 对 host 专家选择 Pinned GGUF 或 native 格式；`src/ops` 下
+   没有 Qwen4 MoE NVFP4 grouped-GEMM 内核（dense projection 有 NVFP4 A16/A4 路径，
+   MoE 专家路径没有）。
+5. 转换器缺口：`official_recipes.py` 有 `qwen3_6_35b_a3b_nvfp4` 先例（routed + shared
+   专家用 `import_encoded` 从 ModelOpt checkpoint 导入 NVFP4，`sources/compressed_tensors.py`
+   处理 ModelOpt scale/divisor），但没有 Qwen4 NVFP4 recipe；`qwen4_exp.py` /
+   `qwen4_exp_gguf.py` 适配器也不读取 ModelOpt NVFP4 源布局。
+6. 结论：在 RTX 3060（sm86）+ 12GB VRAM + host-expert 架构下，权重 NVFP4 既没有硬件
+   FP4 算力，又比 IQ3_XXS 更大、更占主机内存和 PCIe 带宽，投入（新 NVFP4 MoE 内核 +
+   ModelOpt recipe）收益为负；**不启动实现**。仅在换原生 FP4 GPU 或精度驱动且用户
+   明确接受更大足迹时再评估。
