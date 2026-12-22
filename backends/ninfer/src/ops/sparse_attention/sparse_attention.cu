@@ -114,6 +114,39 @@ __device__ __forceinline__ void halves_to_words(int4 low, int4 high,
     out[7] = static_cast<unsigned>(high.w);
 }
 
+// Sixteen NVFP4 codes (8 bytes) times one E4M3 scale, as eight FP16 pairs. The scale conversion
+// and 8-byte code load are shared between both halves, with the same arithmetic as two
+// kv_cache_nvfp4_dequant_f16x8 calls.
+__device__ __forceinline__ void nvfp4_dequant_f16x16(const std::uint8_t* codes,
+                                                     std::uint8_t scale_code,
+                                                     unsigned (&out)[kWordsPerChunk]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const uint2 packed = load_vec<uint2>(codes);
+    const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&packed);
+    __nv_fp8_e4m3 encoded_scale;
+    encoded_scale.__x    = scale_code;
+    const __half scale   = static_cast<__half>(encoded_scale);
+    const __half2 scale2 = __halves2half2(scale, scale);
+#pragma unroll
+    for (int pair = 0; pair < 8; ++pair) {
+        __nv_fp4x2_e2m1 encoded;
+        encoded.__x         = bytes[pair];
+        const __half2 value = __hmul2(static_cast<__half2>(encoded), scale2);
+        out[pair]           = *reinterpret_cast<const unsigned*>(&value);
+    }
+#else
+    const float scale_f  = detail::kNvfp4E4M3ScaleA16[scale_code] * 2.0F;
+    const __half2 scale2 = __float2half2_rn(scale_f);
+    const uint2 packed   = load_vec<uint2>(codes);
+    const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&packed);
+#pragma unroll
+    for (int pair = 0; pair < 8; ++pair) {
+        const __half2 value = __hmul2(kv_cache_e2m1x2_to_half2(bytes[pair]), scale2);
+        out[pair]           = *reinterpret_cast<const unsigned*>(&value);
+    }
+#endif
+}
+
 // Key dimensions [16 c, 16 c + 16) of one row, in the rotated basis, as FP16 pairs.
 template <KvCacheStorage Storage, int Shift>
 __device__ __forceinline__ void decode_key(const KvPlanes& planes, const std::int32_t* table,
@@ -155,8 +188,7 @@ __device__ __forceinline__ void decode_key(const KvPlanes& planes, const std::in
             static_cast<const std::uint8_t*>(planes.k) + plane_offset<128, Shift>(table, head, p, d / 2);
         const std::uint8_t s =
             static_cast<const std::uint8_t*>(planes.k_scale)[plane_offset<16, Shift>(table, head, p, c)];
-        halves_to_words(kv_cache_nvfp4_dequant_f16x8(codes, s),
-                        kv_cache_nvfp4_dequant_f16x8(codes + 4, s), out);
+        nvfp4_dequant_f16x16(codes, s, out);
     }
 }
 
@@ -193,8 +225,7 @@ __device__ __forceinline__ void decode_value(const KvPlanes& planes, const std::
             static_cast<const std::uint8_t*>(planes.v) + plane_offset<128, Shift>(table, head, p, d / 2);
         const std::uint8_t s =
             static_cast<const std::uint8_t*>(planes.v_scale)[plane_offset<16, Shift>(table, head, p, c)];
-        halves_to_words(kv_cache_nvfp4_dequant_f16x8(codes, s),
-                        kv_cache_nvfp4_dequant_f16x8(codes + 4, s), out);
+        nvfp4_dequant_f16x16(codes, s, out);
     }
 }
 

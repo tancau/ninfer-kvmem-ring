@@ -1497,3 +1497,28 @@ runtime 1.93 GiB、媒体缓存后缀命中 916 与看板实时刷新。
 如未来重启此方向：保持 cuBLAS 精确数学、把反量化后的 BF16 权重缓存到持久显存（80 个
 hyper bank 约 640 MiB，估计 decode +5–7%，但会压缩专家缓存），或复刻 cuBLAS MMA 累加
 顺序；两者成本/收益需再权衡。
+
+## 第三轮阶段 19：decode/prefill 微调与 NVFP4 稀疏注意力 16 维反量化（2026-12-23）
+
+1. `--lookup-ngram` 12/16 对照 8（8092 nvfp4，`test_mtp`+`test_lookup`）：
+   - lookup 12：copyedit decode 113.2 tok/s / wall 23.0s；lookup 16：113.5 / 23.8s；
+     基线 8：111.8 / 19.6s；count/prose/needle16k 均在噪声内（count 95.8–96.7 vs 96.4，
+     prose 59.4–61.3 vs 60.7，needle 50.1–55.3 vs 52.3–53.9）。
+   - 无收益，保持 `--lookup-ngram 8`。
+
+2. NVFP4 sparse attention 的 16 维一次反量化（`sparse_attention.cu`，已合入）：
+   - sparse attention staging 把 K/V 每个 16 维块原为两次 `kv_cache_nvfp4_dequant_f16x8`
+     （两次 scale 表查找/FP32→half2、两次 4 字节 code 加载）；改为
+     `nvfp4_dequant_f16x16`：一次 8 字节 `uint2` 加载 + 一次 scale 转换，再做相同的 8 次
+     E2M1→FP16 half2 乘；sm100+ 与 sm86 两条实现路径都保持与原逐值运算一致。
+   - 位精确验证：`test_sparse_attention` 单元测试 **PASS**；固定 384-token 生成请求在
+     base/cand 的 content+reasoning SHA-256 完全相同（`7fbed3e1...`），`test_mtp`/copyedit
+     的 count/prose/needle/MTP 计数逐项一致（decode 差异在 0.3 tok/s 内）。
+   - 102K 媒体 prompt 配对 profile（8092 nvfp4/chunk256）：
+     `qsa_attn` **19.10→18.68s（−0.42s / −2.2%）**；spans 总时长 78.08→77.78s（−0.30s，
+     余量在其他分项噪声内）；prompt_ms 78,512→78,364ms；workspace 883 MiB、
+     KV runtime 1.93 GiB 不变。
+   - 保留：代码量小、数学逐值不变、零质量风险，直接减少 NVFP4 稀疏注意力解码指令。
+
+上线：提交并在干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 /
+runtime 1.93 GiB、媒体缓存后缀 hit 916 与看板实时刷新。
