@@ -4,6 +4,7 @@
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/file_read_error.h"
+#include "core/file_read_queue.h"
 #include "core/startup.h"
 
 #include <cstdlib>
@@ -655,6 +656,7 @@ struct Qwen4ExpCore::Impl {
     std::filesystem::path disk_dir;
     std::uint64_t disk_budget = 0, disk_used = 0;
     bool disk_restore = false;
+    bool cache_trace = false;
 
     std::thread worker;
 
@@ -671,6 +673,7 @@ struct Qwen4ExpCore::Impl {
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+        cache_trace = std::getenv("Q4_CACHE_TRACE") != nullptr;
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
             mtp_controller->reset(drafts, 1);
@@ -1209,6 +1212,7 @@ struct Qwen4ExpCore::Impl {
         const auto prompt_tokens = static_cast<std::uint32_t>(image.tokens.size());
         const auto path          = disk_dir / file_name(image.tokens, image.media_key);
         const auto temporary     = std::filesystem::path(path).concat(".tmp");
+        const auto write_start   = Clock::now();
         {
             std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
             if (media) {
@@ -1251,6 +1255,12 @@ struct Qwen4ExpCore::Impl {
         if (failed) { return; }
         image.file = path;
         disk_used += size;
+        if (cache_trace) {
+            std::fprintf(stderr, "[cache] write_file %.1f MiB in %.3fs (%s)\n",
+                         double(size) / 1048576.0, seconds(write_start, Clock::now()),
+                         path.filename().string().c_str());
+            std::fflush(stderr);
+        }
     }
 
     [[nodiscard]] static std::uint64_t page_rounded(std::uint64_t bytes) {
@@ -1376,29 +1386,62 @@ struct Qwen4ExpCore::Impl {
                         std::uint64_t media_key) {
         auto index = stored_index(tokens, media_key);
         if (!index) { return false; }
-        if (stored[*index].pages.empty()) {
-            if (!make_host_room(page_rounded(stored[*index].bytes)) ||
-                !(index = stored_index(tokens, media_key))) {
-                return false;
-            }
+        const auto t_start = Clock::now();
+        double room_s = 0.0, pin_s = 0.0, read_s = 0.0;
+        const bool from_disk = stored[*index].pages.empty();
+        if (from_disk) {
+            const auto t0 = Clock::now();
+            const bool room_ok = make_host_room(page_rounded(stored[*index].bytes));
+            room_s             = seconds(t0, Clock::now());
+            if (!room_ok || !(index = stored_index(tokens, media_key))) { return false; }
             Stored& image = stored[*index];
+            const auto t1 = Clock::now();
             image.pages   = take_pages(image.bytes);
-            std::ifstream in(image.file, std::ios::binary);
+            pin_s         = seconds(t1, Clock::now());
+            const auto t2 = Clock::now();
             const std::uint64_t header_size =
                 image.media_key != 0 ? sizeof(MediaFileHeader) : sizeof(FileHeader);
-            in.seekg(std::streamoff(header_size +
-                                    4 * (image.header.context.previous.size() + tokens.size())));
-            for (std::uint64_t at = 0; in && at < image.bytes; at += kHostPageBytes) {
-                in.read(reinterpret_cast<char*>(image.pages[at / kHostPageBytes]),
-                        std::streamsize(std::min<std::uint64_t>(kHostPageBytes, image.bytes - at)));
+            const std::uint64_t data_offset =
+                header_size + 4 * (image.header.context.previous.size() + tokens.size());
+            const std::filesystem::path files[1] = {image.file};
+            std::vector<QueuedFileRead> reads;
+            reads.reserve((image.bytes + kHostPageBytes - 1) / kHostPageBytes);
+            for (std::uint64_t at = 0; at < image.bytes; at += kHostPageBytes) {
+                const std::size_t bytes = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(kHostPageBytes, image.bytes - at));
+                reads.push_back(QueuedFileRead{
+                    .file        = 0,
+                    .offset      = data_offset + at,
+                    .destination = std::span<std::uint8_t>(
+                        reinterpret_cast<std::uint8_t*>(image.pages[at / kHostPageBytes]),
+                        bytes)});
             }
-            if (!in) {
+            try {
+                // Overlapped positioned reads: the page slices are disjoint and stay alive until
+                // read() returns. A depth covering the whole image lets every page be in flight
+                // together; smaller depths finish in fixed batches and wait out each batch's tail.
+                const auto queue = FileReadQueue::open(
+                    files, false, std::clamp<std::size_t>(reads.size(), 1, 256));
+                if (!queue) { throw std::runtime_error("file read queue unavailable"); }
+                queue->read(reads);
+            } catch (...) {
                 give_back(image);
                 return false;
             }
+            read_s = seconds(t2, Clock::now());
         }
         Stored& image = stored[*index];
+        const auto t_load = Clock::now();
         instance.executor->load_image(s, image.header, image.pages, kHostPageBytes);
+        const double load_s = seconds(t_load, Clock::now());
+        if (cache_trace) {
+            std::fprintf(stderr,
+                         "[cache] restore %s %.1f MiB room=%.3fs pin=%.3fs read=%.3fs "
+                         "h2d=%.3fs total=%.3fs\n",
+                         from_disk ? "disk" : "host", double(image.bytes) / 1048576.0, room_s,
+                         pin_s, read_s, load_s, seconds(t_start, Clock::now()));
+            std::fflush(stderr);
+        }
         image.last_used           = ++use_clock;
         const std::uint64_t bytes = image.bytes;
         // Within the budget again, the image just read in being the most recently used.

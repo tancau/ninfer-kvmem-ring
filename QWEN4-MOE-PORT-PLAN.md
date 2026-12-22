@@ -1281,3 +1281,77 @@ prompt 1862，hit **916** / computed 946，path `private_turn_closure`，vis 0.1
 TTFT 1.19s，MTP accepted 30/32；fresh 蓝圈请求 content 含 `Blue` 正确。磁盘缓存按
 kv dtype 分 profile，新 nvfp4 目录首次为空、按需生成；旧 rk4v4 缓存保留但不命中。
 
+## 第三轮阶段 13：NVFP4 下 MTP 投机参数与 MTP 层独立 KV 精度（2026-12-23，否决）
+
+背景：阶段 12 切 NVFP4 KV 后散文 decode 有退化迹象（65.3→59.7 tok/s，接受率
+54.4%→50.1%）。按建议依次尝试：① NVFP4 下重调 MTP 投机参数；② MTP 层 KV 独立精度
+（目标层保持 NVFP4，MTP 层用 rk4v4/int8）。两项目标都是恢复散文吞吐，不改目标层精度。
+
+① MTP 投机参数扫描（8092，`ab_mtp_sweep.py`）：
+- 发现这轮脚本直接复用了 `smoke_media_opt.BASE`，其中仍是 `--kv-dtype rk4v4`，
+  因此只测到 rk4v4 基线上的 `--draft-min-p 0.5/0.3/0.7` 差异，不能作为 NVFP4 结论。
+- rk4v4 上 base/0.3/0.7 散文 61.5–65.6 / 59.3–62.7 / 60.4–? tok/s，接受率波动
+  49–66%，差异在单请求噪声内；NVFP4 下的受控参数扫描未再做（动因见下）。
+
+② `--mtp-kv-dtype` 原型（已实现并编译，最终回退）：
+- 改动：`serve_options`/`engine_options`/executor 选项加入 `mtp_kv_cache`；
+  `LayerState` 记录各自 KV storage/layout；`allocate_attention_state`、`kv_view`、
+  staging 按层 layout 分配；profile 名加入 `mtpkv` 避免与旧镜像混用。
+- 8092 同二进制配对 A/B（目标层 nvfp4，`test_mtp.py`，每变体 2–4 轮）：
+  - 基线 nvfp4（4 轮）：count 92.0/89.8/91.6/91.4；prose 53.5/59.3/57.2/57.4
+    （接受率 49.5/60.2/51.1/51.1%）；needle decode 41.1/41.8/50.2/50.3。
+  - MTP 层 rk4v4：state 1092 vs 1094 MiB，KV runtime 1.92 vs 1.93 GiB；
+    count 91.9/91.6/92.4/70.4；prose 57.9/58.5/52.6/61.1（接受率
+    51.2/51.7/46.7/62.3%）；needle decode 45.3/45.6/39.3/39.6。
+  - MTP 层 int8：state 1158 MiB（+64）、workspace 943（+64）、KV runtime 2.05 GiB
+    （+0.12）；prose 52.2/57.9、needle 39.8/40.6，内存更大且无收益。
+- 结论：基线自身 run-to-run 波动（prose 53.5–59.3、needle 41–50、接受率 49–60%）
+  已覆盖 rk4v4 MTP 层的均值差（prose 均值 57.5 vs 56.9），int8 明确更差；无法验证
+  “MTP 层 KV rk4v4 恢复散文退化”。**否决并回退**，不进入生产配置；原型 patch 保留在
+  临时目录 `mtp-kv-dtype-rejected.patch`（未提交）。
+
+后续若再查 NVFP4 散文波动：应先用更长样本（≥3 轮×固定 prompt/seed）降低单请求
+方差，再谈 MTP 参数或 MTP 层精度；当前不把噪声级差异合入。
+
+## 第三轮阶段 14：>100K 媒体磁盘镜像恢复加速（2026-12-23）
+
+问题：阶段 11 后，活跃会话的 >100K 媒体 anchor 驻留 pinned host，命中恢复约 0.3s；但
+host 预算（1536 MiB）只能放一张约 0.85 GiB 的最大镜像，多会话切换或重启后从磁盘 tier
+恢复旧 anchor 需要读 803.5 MiB（rk4v4 实测镜像大小）。旧实现 `restore_stored()` 用
+`std::ifstream` 同步逐页 8 MiB 读取，段耗时定位（8092，Q4_CACHE_TRACE，C: NVMe 冷缓存）：
+`room=0.000s pin=0.052s read=4.547s h2d=0.129s total=4.729s`——**read 占 96%**。
+
+根因（同机微基准 `io_bench.cpp`，803.5 MiB 冷文件，另建 NO_BUFFERING 冷副本）：
+- `std::ifstream` 冷读：C: NVMe 5.0s（170 MB/s），I: RAID 10.9s（74 MB/s）；
+- 缓冲 `ReadFile` 8 MiB 顺序：C: 0.52s（1.55 GB/s），I: 1.09s（735 MB/s）；
+- 缓冲 overlapped `ReadFile` depth=8（IOCP/重叠）：C: 0.325s（2.47 GB/s），
+  I: 0.614s（1.31 GB/s）；
+- 说明瓶颈是 `ifstream` 读路径而非磁盘本身（I: RAID 物理 NO_BUFFERING 为 471 MB/s）。
+
+改动（`qwen4_exp_core.cpp`，仅磁盘 tier 恢复路径，不改模型/KV/缓存格式）：
+- `restore_stored()` 用现成的 `FileReadQueue`（Windows IOCP overlapped 定位读，
+  depth=8）把镜像数据段按 `kHostPageBytes` 直接读入 pinned pages；失败时与旧路径一样
+  归还 pages 并返回 false。
+- 保留 `Q4_CACHE_TRACE` 环境变量开启的 `[cache]` 分段计时日志（默认关闭，不影响生产
+  日志）；不改 `--disk-kv-path`/`--disk-kv-restore` 语义，不改磁盘镜像格式与 profile。
+
+验证（8092，rk4v4 既有 803.5 MiB 镜像，I: 生产同款磁盘路径，冷缓存）：
+- 旧 `ifstream` 基线（8092，C: NVMe 冷缓存，803.5 MiB 镜像）：
+  `room=0.000s pin=0.052s read=4.547s h2d=0.129s total=4.729s`，TTFT 5.35s；
+  微基准冷读 C: 4.713s / I: RAID 10.869s（74 MB/s）。
+- 新 `FileReadQueue` 读取（8092，I: 生产同款 RAID 路径，用 `mkCold` NO_BUFFERING
+  生成冷副本并让引擎启动读盘清掉缓存）：
+  - depth=8：`read=2.362s h2d=0.040s total=2.455s`，TTFT 3.34s。
+  - depth=覆盖整张镜像页数（101，消除每 8 页的批次屏障）：
+    `room=0.000s pin=0.053s read=1.871s h2d=0.127s total=2.051s`，TTFT **2.77s**，
+    wall 3.20s，answer `Yes.`，hit **102765/102802**，path `private_turn_closure`。
+  - 同进程随后同请求：`restore host 804.0 MiB read=0.000s h2d=0.032s total=0.032s`，
+    TTFT 81ms，answer `Yes.`（host 命中路径未回退）。
+- 对照旧实现 I: 冷读（阶段 11 实测磁盘恢复 TTFT 10.97s / wall 14.24s；微基准
+  `ifstream` I: 10.87s）：本次冷恢复 read 1.871s ≈ 430 MB/s，已接近该 RAID
+  NO_BUFFERING 顺序读物理上限（471 MB/s），软件读路径不再是主瓶颈。
+- 结论：>100K 媒体旧 anchor 的冷磁盘恢复总耗时 4.7–10.9s → **2.05s**（I: 端到端
+  TTFT 约 2.8s），host 热命中保持 0.032s；不改镜像格式/缓存语义/模型质量。
+
+生产恢复与对应关系：生产 nvfp4 profile 的镜像尺寸与 rk4v4 略有差异（约 +3%），但读取
+路径相同；host 命中路径未变（0.032s h2d）；媒体缓存/质量门不受影响。
