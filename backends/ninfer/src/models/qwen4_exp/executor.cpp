@@ -719,7 +719,7 @@ struct Executor::Impl {
     // when spans are off.
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens = 0;
-    DeviceBuffer span_stack, span_positions, span_rope, span_rows;
+    DeviceBuffer span_stack, span_positions, span_rope, span_rows, span_mrope;
     // A span's n-gram rows, read in one batch while its layers before the first PLE layer run.
     std::unique_ptr<PinnedHostBuffer> span_host_rows;
     std::vector<std::uint64_t> span_row_ids;
@@ -3036,8 +3036,9 @@ struct Executor::Impl {
         span_rope      = DeviceBuffer(std::size_t(tokens) * 4);
         span_mixed     = DeviceBuffer(std::size_t(tokens) * config.hidden_size * 2);
         span_inject    = DeviceBuffer(std::size_t(tokens) * config.hc_count * 4);
+        span_mrope     = DeviceBuffer(std::size_t(tokens) * 3 * 4);
         std::uint64_t bytes = span_stack.bytes + span_positions.bytes + span_rope.bytes +
-                              span_mixed.bytes + span_inject.bytes;
+                              span_mixed.bytes + span_inject.bytes + span_mrope.bytes;
         if (table) {
             span_row_bytes = std::size_t(config.ngram_heads()) * options.ngram->layout.row_bytes;
             span_rows      = DeviceBuffer(std::size_t(tokens) * span_row_bytes);
@@ -3129,9 +3130,7 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
         }
         const std::size_t prompt = sequence.media_rope.size() / 3;
-        if (prompt != 0 && start < prompt) {
-            throw std::invalid_argument("qwen4_exp forward: a media prompt prefills chunk by chunk");
-        }
+        const bool media_span    = prompt > start;
         const std::size_t chunks = (n + c - 1) / c;
         const auto last_count    = static_cast<std::uint32_t>(n - (chunks - 1) * c);
         check_tokens(tokens.subspan((chunks - 1) * c), logit_rows);
@@ -3170,6 +3169,13 @@ struct Executor::Impl {
             }
             Tensor mixed(rank.mixed, DType::BF16, {h, t});
             ops::embedding(Tensor(rank.ids, DType::I32, {t}), embedding_table, mixed, st);
+            for (const MediaRun& run : media_runs) {
+                const Tensor source(static_cast<std::byte*>(vision_embeddings.p) +
+                                        std::size_t(run.source) * std::size_t(h) * 2,
+                                    DType::BF16, {h, run.count});
+                const Tensor columns(rank.scatter + run.offset, DType::I32, {run.count});
+                ops::scatter(source, columns, mixed, st);
+            }
             Tensor stack(chunk_stack(k), DType::FP32, {h, hc, t});
             ops::hyper_connection_expand(mixed, stack, st);
             CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(span_positions.p) + k * c,
@@ -3177,6 +3183,11 @@ struct Executor::Impl {
                                        cudaMemcpyDeviceToDevice, st));
             CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(span_rope.p) + k * c, rank.rope,
                                        std::size_t(t) * 4, cudaMemcpyDeviceToDevice, st));
+            if (mrope) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::int32_t*>(span_mrope.p) + k * c * 3, rank.mrope,
+                    std::size_t(t) * 3 * 4, cudaMemcpyDeviceToDevice, st));
+            }
             sequence.position += std::uint32_t(t);
         }
         sequence.position = start;
@@ -3238,6 +3249,15 @@ struct Executor::Impl {
                     if (plan.gdn) {
                         run_gdn(plan, i, state, rank, part);
                     } else {
+                        const bool chunk_media =
+                            media_span && start + std::uint32_t(k * c) < prompt;
+                        mrope = chunk_media;
+                        if (chunk_media) {
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                rank.mrope,
+                                static_cast<const std::int32_t*>(span_mrope.p) + k * c * 3,
+                                std::size_t(t) * 3 * 4, cudaMemcpyDeviceToDevice, st));
+                        }
                         // The span holds the sequence at its start; chunk k begins k chunks on.
                         AttentionInputs in = target_inputs(i, state, rank, part);
                         in.first           = start + std::uint32_t(k * c);
@@ -3311,6 +3331,7 @@ struct Executor::Impl {
                 }
                 // The next pass's MTP cells start from the last chunk's stack, which it copied.
             }
+            retire_media(sequence);
         } catch (...) {
             rank.stack  = own_stack;
             rank.mixed  = own_mixed;
@@ -3324,6 +3345,16 @@ struct Executor::Impl {
     // Tokens one prompt call may take: a span with spans on, else a chunk.
     [[nodiscard]] std::uint32_t prompt_step() const noexcept {
         return span_tokens != 0 ? span_tokens : options.prefill_chunk;
+    }
+
+    // A media prompt's per-position columns and three-axis RoPE positions are only needed while
+    // its prompt is prefilling; once the prompt is done decode can use captured graphs.
+    static void retire_media(SequenceState& sequence) {
+        const std::size_t prompt = sequence.media_rope.size() / 3;
+        if (prompt != 0 && sequence.position >= prompt) {
+            sequence.media_columns.clear();
+            sequence.media_rope.clear();
+        }
     }
 
     void forward(std::uint32_t s, std::span<const std::int32_t> tokens, std::uint32_t logit_rows,
@@ -3346,6 +3377,7 @@ struct Executor::Impl {
             const Committed committed{&sequence, 0, part.count, position, tokens};
             mtp_catch_up(std::span(&committed, 1));
         }
+        retire_media(sequence);
     }
 
     // Whether forward_branches() runs: every sparse-attention layer keeps its KV on the device.

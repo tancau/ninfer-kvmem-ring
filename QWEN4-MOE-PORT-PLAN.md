@@ -921,3 +921,46 @@ DiskKvGiB（默认安装目录 disk-kv，16 GiB）并说明磁盘上含对话上
   （媒体 t=1 解码、低匹配 profile/新领域）并补 reset 后 KV trim/缓存 regrow 与
   disk-kv 水合回归。
 
+## 第三轮阶段 5：媒体请求预填 span + 解码 CUDA Graph（2026-12-22，已上线）
+
+问题定位（生产 requests.jsonl 34 条媒体请求）：
+- 所有媒体请求 `hit_med=0`、MTP 全程关闭（`set_media` 置 `mtp_follows=false`，MTP block
+  只处理文本 cell）；3-4K 图片 prompt 预填 ~7.5-8.8s（约 500 tok/s），而文本 span 预填
+  ~1.1-1.4k tok/s；>100K 媒体请求 TTFT 中位 **265.3s**（prefill 264.2s），decode 中位
+  29.7 tok/s，3-4K 媒体 decode 中位 42 tok/s。
+- 根因一：`prompt_step_tokens` 对 `r.media` 强制每次只处理 256-token chunk，媒体 prompt
+  被拒绝进入 `forward_span`（layer-major 跨 chunk 复用专家 pool 拷贝），每个 chunk 都重复
+  逐层拷贝未缓存专家到 slot pool。
+- 根因二：`media_columns` 在 prompt 完成后不清除，`media_sequence` 永久为真，整个解码
+  阶段无法捕获/复用 CUDA Graph（`--spec mtp` 仍不可用）。
+
+改动：
+- `forward_span` 支持媒体 prompt：按 chunk stage 时用 vision embeddings scatter 替换媒体
+  token 嵌入；把每 chunk 的 3-axis RoPE 位置存入 `span_mrope`；attention 相按 chunk 恢复
+  `mrope` 与三轴位置；每层专家阶段继续跨 chunk 分组复用 slot pool。
+- 媒体 prompt 结束后在 `forward`/`forward_span` 清除 `media_columns`/`media_rope`（保留
+  `rope_delta`），解码阶段恢复 CUDA Graph 捕获；MTP 仍按设计关闭（不触碰 `mtp_follows`）。
+- `qwen4_exp_core.cpp` 的 `prompt_step_tokens` 不再对媒体强制 chunk，使用 prompt span 步长。
+
+8092 A/B（同一构建/参数，base vs 改动后，输出内容与 reasoning 哈希完全一致）：
+- 大图 920 prompt / max_tokens 128（颜色一问）：prefill **2126→883ms**（432.6→1042
+  tok/s，**2.41×**），TTFT 2.3→1.0s，wall 3.44→2.01s，decode 57.6→66.0（+14.6%）。
+- 长文本+图 2901 prompt：prefill **5958→2083ms**（487→1393 tok/s，**2.86×**），
+  TTFT 6.0→2.1s，wall 6.33→2.37s；输出 'Red' 哈希一致。
+- describe 915 prompt / max_tokens 256（输出 224 tok）：prefill **2068→814ms**（2.54×），
+  decode 41.0→47.4（+15.6%），wall 7.63→5.51s；1141 字符全文哈希一致。
+- 另一个 920 prompt：prefill 2111→825ms，decode 40.3→46.5（+15.4%）。
+- 小图 104 prompt：prefill 605→548ms；decode 36.5→41.6（输出短波动）。
+- 100K 长媒体（102,769 prompt：98K 文本 + 920-token 图）：prefill **83.2s**（1.24k
+  tok/s）vs 生产 >100K 媒体基线中位 **264.2s**（约 **3.2×** 加速）；答案含
+  `BLUE-FALCON-7391` 与 `Red`；随后再发 920 prompt 媒体请求 wall 1.87s、prefill 829ms、
+  decode 62.5，引擎正常；未 OOM。
+- 文本路径语义不变（媒体 scatter 循环为空、mrope 仍 false、`retire_media` 对无媒体
+  prompt 无操作）；候选二进制 smoke：计数/16K needle 命中/复制编辑成功/工具调用合法。
+- 代价：媒体序列解码会捕获 CUDA Graph，启动后首次捕获增加约 60-70 MiB 显存占用，
+  free 仍保持约 600-700 MiB。
+
+上线：源码已合入并重编 `ninfer-serve.exe`；无需新增启动参数（部署包 v16 脚本兼容），
+生产重启后 8082/8081/8080 全 200。媒体请求仍不启用 prefix context cache（
+`reusable = identity.reusable && !media`）与 MTP；这两项留作后续可选工作。
+

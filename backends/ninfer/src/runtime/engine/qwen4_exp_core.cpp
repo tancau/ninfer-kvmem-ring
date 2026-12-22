@@ -1513,7 +1513,7 @@ struct Qwen4ExpCore::Impl {
             }
         }
         const std::uint32_t chunk_tokens = executor.options().prefill_chunk;
-        std::uint32_t step               = r.media ? chunk_tokens : executor.prompt_step();
+        std::uint32_t step               = executor.prompt_step();
         const bool peers_decoding =
             std::any_of(slots.begin(), slots.end(), [&](const Slot& other) {
                 return other.request && other.request.get() != &r && other.request->decoding;
