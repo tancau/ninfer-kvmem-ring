@@ -964,3 +964,84 @@ DiskKvGiB（默认安装目录 disk-kv，16 GiB）并说明磁盘上含对话上
 生产重启后 8082/8081/8080 全 200。媒体请求仍不启用 prefix context cache（
 `reusable = identity.reusable && !media`）与 MTP；这两项留作后续可选工作。
 
+## 第三轮质量门：生产配置（rk4v4 + reserve 512）GSM8K/MMLU（2026-12-22，通过）
+
+在 8092 用生产同配置（rk4v4、`--default-thinking-budget 8192`、
+`--thinking-answer-reserve 512`、`--reasoning-loop conclude`、MTP + ngram lookup 等；
+测试服务不挂磁盘 KV）复测：
+- GSM8K 100（0-shot，末行 `#### 数字` 判分，max_tokens 1024）：**96/100 = 96.0%**，
+  错题 12/16/62/85；与阶段 1 基线（rk4v4 base 96/100）一致。
+- MMLU 100（0-shot，字母判分，max_tokens 768）：**85/100 = 85.0%**，错题
+  7/10/11/24/27/34/40/47/51/62/63/80/81/92/99；与历史基线 85/100 一致。
+- 结论：`--thinking-answer-reserve 512` 及此前 rk4v4/思考循环/媒体 span 等改动在
+  该质量门上无回退。HumanEval 夹具当前不在 temp 目录，未跑。
+
+## 第三轮阶段 6：媒体序列 MTP 解锁（2026-12-22，已上线）
+
+问题：阶段 5 后媒体 prompt 预填 span/解码图已启用，但 `set_media` 仍把
+`mtp_follows` 置 false，MTP block 只处理文本 cell；媒体 decode 47-66 tok/s，
+低于文本 60-70 tok/s。根因是 MTP catch-up 只支持 1-D 文本 RoPE 与文本 token
+embedding，未覆盖媒体 prompt 的三轴 mRoPE 以及 shift 一位后的 Vision embedding。
+
+改动（`backends/ninfer/src/models/qwen4_exp/executor.cpp`）：
+- `set_media` 不再关闭单卡 `mtp_follows`（`stop_drafting`/`--spec` 显式停止草稿时保持
+  false；多卡仍关闭，Vision embeddings 在 rank 0）。媒体 prompt 预填时 MTP catch-up 跟随。
+- MTP cell q 配对 stack[q] 与 token[q+1]：prompt 内 q 的 RoPE 用 `media_rope` 三轴
+  （axis-major `[3,count]`，上传到新 `mtp_axes`）；prompt 后用 `position + rope_delta`；
+  `draft` 步骤同样加 `rope_delta`。`mtp_pending` 保存 prompt 末尾 stack 的三轴 RoPE，
+  供 draft step0 与首个 decode catch-up 使用。
+- shifted vision embedding：若 cell 配对的 token[q+1] 是媒体 token，`mtp_pass` 在
+  `embed_cells` 后用 `ops::scatter` 把 vision merged embedding 覆盖到该 cell 列（与主仓
+  qwen3_5 `MtpAlignmentWindow::shifted_visual_overlap` 对齐）。
+- `mtp_pass` 按 part 选择三轴/1-D RoPE（`AttentionInputs::axes`），新增
+  `mtp_rope/mtp_axes/mtp_scatter` 缓冲与扩展 host staging。文本路径在 `media_rope` 为空时
+  rope==positions、axes 为空、vision_runs 为空，语义与数值不变。
+- 无需新增启动参数，部署包脚本兼容。
+
+验证（8092，候选二进制）：
+- 非 speculative（`--spec none`，去掉 expert-profile 夹具启动）与生产基线（`9a22d1d1`）
+  的 6 个媒体 prompt 输出 content/reasoning 哈希**逐字一致**：small 104
+  `f2b913415676`、large 920 `ba19e9c3d5f4/8eaa33a5fd30`、longtext 2901
+  `ba19e9c3d5f4/06573d8f602e`、describe 915 `a6ffc61eb2a2`、describe_long 919
+  `619ffea5ade0`、multi 986 `df58439cc283`。证明改动不改变 target/非 spec 路径。
+- 注意：开启 MTP 后 greedy 输出与非 spec 不保证逐字相同：候选文本 3 个长 prompt
+  （essay/story/math）spec vs nospec 的 content/reasoning 哈希也全部不同，这是引擎
+  speculative 验证按 batch 宽度计算的既有数值特性；因此媒体 MTP 的验收用“非 spec 哈希
+  不变 + 媒体 QA 正确率”，而非 spec-on 哈希相同。
+- 媒体 QA（6 个合成图，spec-on）：red_circle / blue_circle / green_square /
+  yellow_triangle / two_red / mixed_square 的颜色、形状、数量答案 **6/6** 正确，全部
+  finish=stop，decode 57.8-80.5 tok/s，MTP accepted 55.9%-86.7%。
+- 8092 A/B（同一候选构建，warm 后；base=阶段 5 生产 `9a22d1d1`，cand=媒体 MTP）：
+  | 请求 | prompt | base prefill / decode | cand prefill / decode | wall base→cand |
+  |---|---:|---|---|---|
+  | small 104 | 104 | 792ms / 44.3 | 643ms / 68.8 | 1.92→1.26s |
+  | large 920 | 920 | 818ms / 66.6 | 904ms / 80.6（+21.0%） | 1.93→1.84s |
+  | longtext 2901 | 2901 | 2022ms / 129.6 | 2300ms / 123.3 | 2.29→2.56s |
+  | describe 915 | 915 | 788ms / 49.1 | 872ms / 59.9（+22.0%） | 5.34→4.23s |
+  | describe_long 919 | 919 | 811ms / 52.3 | 901ms / 70.4（+34.6%） | 9.49→5.67s |
+  | multi 986 | 986 | 861ms / 45.7 | 973ms / 58.0（+26.9%） | 1.65→1.67s |
+  - 预填代价：MTP catch-up 按 chunk 运行，媒体 prompt 预填慢约 **6%-11%**（920 图片
+    +89~105ms，2901 图片 +278ms）；短输出（longtext 33 tok）wall 因预填代价变慢约
+    0.27s，中长输出（describe/describe_long）decode 收益明显超过预填代价。
+  - 冷启动首次媒体请求（新进程第一个请求）有一次约 2s 的额外初始化（warm 后 small
+    TTFT 740ms）；后续请求正常。
+  - >100K 媒体（102,769 prompt，max_tokens 256，spec-on）实测：无阈值时 prefill
+    **94.5s**（vs 阶段 5 同题 83.2s，**+13.6%**），decode 41.6 tok/s（阶段 5 同题
+    40.2，仅 +3.5%；长上下文 attention 让 4 步 draft + verify 变贵），MTP accepted
+    44/54 (81.5%)。因此 MTP 对 >100K 媒体不划算（短输出还要多等 ~10s TTFT）。
+    加入阈值：**prompt >65536 token 的媒体序列保持 mtp_follows=false**（单卡 ≤64K 才跟随）。
+- 阈值生效复测（同 102,769 prompt，max_tokens 256）：prefill **82.1s**（阶段 5 同题
+  83.2s，无回退）、TTFT 82.3s、decode 40.9 tok/s，日志无 mtp accepted（MTP 关闭），
+  输出完整含 `BLUE-FALCON-7391` 与 `Red`；随后 920 prompt 媒体请求 MTP 恢复
+  （accepted 27/43、decode 57.8、输出 Red），无 OOM。
+- 按生产历史 36 条媒体请求估算（≤64K 媒体 prefill +8%、decode /1.30，>64K 无 MTP 变化）：
+  ≤64K 的 29 条中 **27 条** wall 净变快（全部中位 +1.07s，正收益中位 **+2.53s**）；
+  >500 输出 token 的 16 条中位省 **4.24s**；7 条 >100K 维持阶段 5 路径不变。生产媒体
+  分布 <8K n=23、8-32K n=4、>100K n=7，收益集中在占多数的中短上下文。
+- 文本路径回归：候选二进制 3 个文本 prompt（essay/story/math，max_tokens 384-512）
+  MTP accepted 56.4%-88.3%，decode 59.1/60.1/79.2 tok/s，输出正常。
+
+上线：源码合入并重编 `ninfer-serve.exe`；生产以新二进制重启并验证
+8082/8081/8080 全 200。无需新增参数；部署包 v16 脚本兼容。媒体请求仍不启用
+prefix context cache（`reusable = identity.reusable && !media`），留待后续。
+

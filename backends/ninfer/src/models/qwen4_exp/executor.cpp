@@ -426,6 +426,10 @@ struct SequenceState {
     LayerState mtp;
     DeviceBuffer mtp_pending, mtp_scratch_tail;
     bool mtp_follows = true;
+    // The RoPE axes the kept stack (mtp_pending) rotates at when its position is inside a media
+    // prompt's three-axis positions; otherwise draft step zero uses position plus rope_delta.
+    std::array<std::int32_t, 3> mtp_pending_rope{};
+    bool mtp_pending_axes = false;
     // The last verify(): the n-gram context before it and the tokens it ran.
     NgramContext verify_context;
     std::vector<std::int32_t> verify_tokens;
@@ -569,6 +573,9 @@ struct Executor::Impl {
         std::int32_t column     = 0;
         std::int32_t count      = 0;
         std::uint32_t first     = 0;
+        // Its cells' [3, count] RoPE axes when they rotate on a media prompt's three axes; null
+        // for the text axis at rope positions.
+        const std::int32_t* axes = nullptr;
     };
 
     // Tokens a target pass committed for one sequence: `count` of them from column `column` of
@@ -626,9 +633,10 @@ struct Executor::Impl {
     // tokens, leaves its state in, a layer's as soon as that part has run it; branch_origin points
     // to it, and the branches start from it.
     SequenceSnapshot* branch_capture = nullptr;
-    // The MTP chain on the head rank: token ids and positions of a pass's cells (a draft step's at
-    // step * sequences), staged from the host.
-    DeviceBuffer mtp_ids, mtp_positions, ngram_prefetch_tokens;
+    // The MTP chain on the head rank: token ids, positions and 1-D RoPE positions of a pass's
+    // cells (a draft step's at step * sequences), three-axis RoPE positions for cells inside a
+    // media prompt, and the columns that take a Vision embedding, staged from the host.
+    DeviceBuffer mtp_ids, mtp_positions, mtp_rope, mtp_axes, mtp_scatter, ngram_prefetch_tokens;
     DeviceBuffer mtp_logprobs;
     std::unique_ptr<PinnedHostBuffer> mtp_staging;
     cudaEvent_t mtp_staged       = nullptr;
@@ -1305,8 +1313,16 @@ struct Executor::Impl {
         sequence.media_columns = std::move(columns);
         sequence.media_rope    = std::move(rope_positions);
         sequence.rope_delta    = rope_delta;
-        // The MTP block drafts from text cells only; the sequence stops drafting until a reset.
-        sequence.mtp_follows = false;
+        // Single-device prompts up to 64K tokens follow in the MTP block: its cells take the
+        // prompt's shifted vision embeddings and three-axis RoPE positions, and later cells add
+        // rope_delta. Longer media prompts keep drafting off, as long-context attention makes the
+        // per-chunk catch-up and draft steps cost more than they save, and a split model keeps
+        // drafting off as the Vision embeddings live on rank zero. Requests that stopped drafting
+        // keep mtp_follows false.
+        static constexpr std::size_t kMediaMtpMaxPrompt = 65536;
+        if (device.size() != 1 || tokens > kMediaMtpMaxPrompt) { sequence.mtp_follows = false; }
+        sequence.mtp_pending_axes = false;
+        sequence.mtp_pending_rope = {};
         CUDA_CHECK(cudaStreamSynchronize(ranks[0].stream));
     }
 
@@ -1555,7 +1571,11 @@ struct Executor::Impl {
             options.prefill_chunk, std::uint64_t(verify_width) * options.sequences);
         mtp_ids       = DeviceBuffer(cells * 4);
         mtp_positions = DeviceBuffer(cells * 4);
-        mtp_staging   = std::make_unique<PinnedHostBuffer>(cells * 8);
+        mtp_rope      = DeviceBuffer(cells * 4);
+        mtp_axes      = DeviceBuffer(cells * 3 * 4);
+        mtp_scatter   = DeviceBuffer(cells * 4);
+        mtp_staging   = std::make_unique<PinnedHostBuffer>(
+            cells * 28 + std::uint64_t(options.draft_tokens) * options.sequences * 4);
         if (options.draft_min_p > 0) {
             mtp_logprobs = DeviceBuffer(std::uint64_t(options.draft_tokens) * options.sequences * 4);
         }
@@ -1571,7 +1591,9 @@ struct Executor::Impl {
         for (SequenceState& sequence : sequences) {
             sequence.mtp_scratch_tail = DeviceBuffer(sequence.mtp.tail.bytes);
         }
-        memory.ranks[head].workspace_bytes += mtp_ids.bytes + mtp_positions.bytes + mtp_logprobs.bytes + ngram_prefetch_tokens.bytes +
+        memory.ranks[head].workspace_bytes += mtp_ids.bytes + mtp_positions.bytes + mtp_rope.bytes +
+                                              mtp_axes.bytes + mtp_scatter.bytes + mtp_logprobs.bytes +
+                                              ngram_prefetch_tokens.bytes +
                                               sequences.size() * sequences.front().mtp.tail.bytes;
     }
 
@@ -2054,8 +2076,10 @@ struct Executor::Impl {
         sequence.context  = NgramContext::sequence_start(ngram, config.eos_token_id);
         sequence.media_columns.clear();
         sequence.media_rope.clear();
-        sequence.rope_delta  = 0;
-        sequence.mtp_follows = true;
+        sequence.rope_delta       = 0;
+        sequence.mtp_follows      = true;
+        sequence.mtp_pending_axes = false;
+        sequence.mtp_pending_rope = {};
         for (std::size_t i = 0; i < layers.size(); ++i) {
             RankBinding bind(device, layers[i].rank);
             const cudaStream_t stream = ranks[layers[i].rank].stream;
@@ -2416,6 +2440,7 @@ struct Executor::Impl {
     struct AttentionInputs {
         const std::int32_t* positions = nullptr; // sequence indices: KV slots, causal order
         const std::int32_t* rope      = nullptr; // 1-D RoPE positions
+        const std::int32_t* axes      = nullptr; // [3, count] RoPE axes; null reads rank.mrope
         void* index                   = nullptr; // BF16 [640, count]
         void* tail                    = nullptr; // FP32 [128, 3]
         std::uint32_t first           = 0;       // the first position, as the host knows it
@@ -2476,7 +2501,8 @@ struct Executor::Impl {
             // rotated dimensions on axis i % 3 (the interleaved MRoPE sections). Under YaRN, text
             // too: the fused norm and rotation fixes the unscaled one, so the rotation is its own
             // Op, one tensor at a time (its YaRN forms cover 24 query and 2 key heads that way).
-            const Tensor axes(rank.mrope, DType::I32, {t, 3});
+            const Tensor axes(in.axes != nullptr ? const_cast<std::int32_t*>(in.axes) : rank.mrope,
+                              DType::I32, {t, 3});
             const Tensor line(const_cast<std::int32_t*>(in.rope), DType::I32, {t});
             const int rotary = static_cast<int>(float(d) * config.partial_rotary_factor);
             ops::rmsnorm(q3, a.query_norm, config.rms_norm_eps, true, qo, s);
@@ -3630,21 +3656,44 @@ struct Executor::Impl {
         return mtp && sequence.mtp_follows && sequence.position > 0;
     }
 
-    // Uploads an MTP pass's token ids and cell positions to the head rank's chain buffers, at the
-    // given offsets.
+    // Uploads an MTP pass's token ids, cell positions, 1-D RoPE positions, three-axis RoPE axes
+    // and Vision scatter columns to the head rank's chain buffers, at the given offsets.
     void stage_mtp(std::span<const std::int32_t> ids, std::size_t ids_at,
-                   std::span<const std::int32_t> positions, std::size_t positions_at) {
+                   std::span<const std::int32_t> positions, std::size_t positions_at,
+                   std::span<const std::int32_t> rope, std::size_t rope_at,
+                   std::span<const std::int32_t> axes = {}, std::size_t axes_at = 0,
+                   std::span<const std::int32_t> scatter = {}, std::size_t scatter_at = 0) {
         RankState& rank = ranks[model.head_rank()];
         CUDA_CHECK(cudaEventSynchronize(mtp_staged));
         auto* host                 = static_cast<std::int32_t*>(mtp_staging->data());
         const std::size_t capacity = mtp_ids.bytes / 4;
         std::memcpy(host, ids.data(), ids.size() * 4);
         std::memcpy(host + capacity, positions.data(), positions.size() * 4);
+        std::memcpy(host + 2 * capacity, rope.data(), rope.size() * 4);
+        if (!axes.empty()) {
+            std::memcpy(host + 3 * capacity, axes.data(), axes.size() * 4);
+        }
+        if (!scatter.empty()) {
+            std::memcpy(host + 6 * capacity, scatter.data(), scatter.size() * 4);
+        }
         CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(mtp_ids.p) + ids_at, host,
                                    ids.size() * 4, cudaMemcpyHostToDevice, rank.stream));
         CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(mtp_positions.p) + positions_at,
                                    host + capacity, positions.size() * 4, cudaMemcpyHostToDevice,
                                    rank.stream));
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(mtp_rope.p) + rope_at,
+                                   host + 2 * capacity, rope.size() * 4, cudaMemcpyHostToDevice,
+                                   rank.stream));
+        if (!axes.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(mtp_axes.p) + axes_at,
+                                       host + 3 * capacity, axes.size() * 4,
+                                       cudaMemcpyHostToDevice, rank.stream));
+        }
+        if (!scatter.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(mtp_scatter.p) + scatter_at,
+                                       host + 6 * capacity, scatter.size() * 4,
+                                       cudaMemcpyHostToDevice, rank.stream));
+        }
         CUDA_CHECK(cudaEventRecord(mtp_staged, rank.stream));
     }
 
@@ -3702,7 +3751,8 @@ struct Executor::Impl {
     // block's sparse-attention layer advances that stack, which stays in the head rank's stack
     // plane. Drafting cells run the indexer on the sequences' scratch tails.
     void mtp_pass(std::span<const MtpPart> parts, std::int32_t n, const std::int32_t* ids,
-                  const std::int32_t* positions, bool drafting) {
+                  const std::int32_t* positions, const std::int32_t* rope,
+                  std::span<const MediaRun> vision_runs, bool drafting) {
         RankState& rank      = ranks[model.head_rank()];
         const cudaStream_t s = rank.stream;
         WorkspaceArena& ws   = *rank.workspace;
@@ -3710,6 +3760,17 @@ struct Executor::Impl {
         const auto hc        = static_cast<std::int32_t>(config.hc_count);
         const float eps      = config.rms_norm_eps;
         embed_cells(ids, n, rank.mixed);
+        Tensor mixed(rank.mixed, DType::BF16, {h, n});
+        // A media prompt's shifted cells whose token is an image or video token take the tower's
+        // merged embedding, as the target layers did.
+        for (const MediaRun& run : vision_runs) {
+            const Tensor source(static_cast<std::byte*>(vision_embeddings.p) +
+                                    std::size_t(run.source) * std::size_t(h) * 2,
+                                DType::BF16, {h, run.count});
+            const Tensor columns(static_cast<std::int32_t*>(mtp_scatter.p) + run.offset, DType::I32,
+                                 {run.count});
+            ops::scatter(source, columns, mixed, s);
+        }
         Tensor embedded(rank.mixed, DType::BF16, {h, n});
         Tensor embedded_norm(rank.d, DType::BF16, {h, n});
         ops::rmsnorm(embedded, mtp->embedding_norm, eps, true, embedded_norm, s);
@@ -3724,25 +3785,26 @@ struct Executor::Impl {
         ops::hyper_connection_expand(token, Tensor(rank.c, DType::BF16, {h, hc, n}), stack, s);
 
         const LayerPlan& plan = mtp->layer;
-        Tensor mixed(rank.mixed, DType::BF16, {h, n});
         Tensor inject(rank.inject, DType::FP32, {hc, n});
         {
             auto scope = ws.scope();
             ops::hyper_connection_read(stack, plan.attn_hc.weights(), eps, ws, mixed, &inject, s);
         }
-        // MTP cells rotate on the one text axis.
-        const bool media = std::exchange(mrope, false);
+        // Cells inside a media prompt rotate on its three axes; text cells on the one text axis.
+        const bool outer_mrope = std::exchange(mrope, false);
         for (const MtpPart& part : parts) {
             SequenceState& sequence = *part.sequence;
             const Part cells{.sequence = &sequence, .column = part.column, .count = part.count};
+            mrope = part.axes != nullptr;
             run_qsa(plan, sequence.mtp, rank, cells,
                     {.positions = positions + part.column,
-                     .rope      = positions + part.column,
+                     .rope      = rope + part.column,
+                     .axes      = part.axes,
                      .index     = nullptr,
                      .tail      = drafting ? sequence.mtp_scratch_tail.p : sequence.mtp.tail.p,
                      .first     = part.first});
         }
-        mrope = media;
+        mrope = outer_mrope;
         {
             auto scope = ws.scope();
             ops::hyper_connection_write_read(stack, Tensor(rank.y, DType::BF16, {h, n}), inject,
@@ -3813,7 +3875,8 @@ struct Executor::Impl {
         RankState& rank  = ranks[model.head_rank()];
         const auto width = std::size_t(config.hc_count) * config.hidden_size;
         std::vector<MtpPart> parts;
-        std::vector<std::int32_t> ids, positions;
+        std::vector<std::int32_t> ids, positions, rope, axes, scatter;
+        std::vector<MediaRun> vision_runs;
         std::int32_t n = 0;
         for (const Committed& c : committed) {
             SequenceState& sequence = *c.sequence;
@@ -3823,31 +3886,98 @@ struct Executor::Impl {
             const std::int32_t cells  = c.count - (kept ? 0 : 1);
             const std::uint32_t first = kept ? c.position - 1 : 0;
             if (cells == 0) { continue; }
-            if (kept) { stage_hidden(sequence.mtp_pending.p, 1, n); }
+            const std::int32_t column = n;
+            if (kept) { stage_hidden(sequence.mtp_pending.p, 1, column); }
             if (c.count > 1) {
                 stage_hidden(rank.stack + width * std::size_t(c.column), c.count - 1,
-                             n + (kept ? 1 : 0));
+                             column + (kept ? 1 : 0));
             }
-            parts.push_back({&sequence, n, cells, first});
-            ids.insert(ids.end(), c.tokens.begin() + (kept ? 0 : 1), c.tokens.end());
+            // The cells' RoPE positions: three axes inside a media prompt, else the text axis one
+            // shifted by the prompt's rope delta. Their tokens are the prompt positions after each
+            // cell's stack; a shifted token that is a Vision placeholder takes its merged
+            // embedding, and the sequence's media state is still present until its prompt retires.
+            const std::size_t prompt  = sequence.media_rope.size() / 3;
+            const std::size_t media_n = sequence.media_columns.size();
+            bool part_axes = false;
+            std::vector<std::int32_t> axes_of_cells(3 * std::size_t(cells), 0);
             for (std::int32_t q = 0; q < cells; ++q) {
-                positions.push_back(static_cast<std::int32_t>(first) + q);
+                const std::int32_t at = static_cast<std::int32_t>(first) + q;
+                std::int32_t line     = at + sequence.rope_delta;
+                if (prompt != 0 && std::size_t(at) < prompt) {
+                    part_axes = true;
+                    for (std::size_t axis = 0; axis < 3; ++axis) {
+                        axes_of_cells[axis * std::size_t(cells) + std::size_t(q)] =
+                            sequence.media_rope[axis * prompt + std::size_t(at)];
+                    }
+                    line = sequence.media_rope[std::size_t(at)];
+                } else if (prompt == 0 && kept && q == 0 && sequence.mtp_pending_axes) {
+                    // The kept stack is the prompt's last token, whose MTP cell rotates on the
+                    // media prompt's three axes, as draft step zero did.
+                    part_axes = true;
+                    for (std::size_t axis = 0; axis < 3; ++axis) {
+                        axes_of_cells[axis * std::size_t(cells)] = sequence.mtp_pending_rope[axis];
+                    }
+                    line = sequence.mtp_pending_rope[0];
+                } else {
+                    for (std::size_t axis = 0; axis < 3; ++axis) {
+                        axes_of_cells[axis * std::size_t(cells) + std::size_t(q)] = line;
+                    }
+                }
+                positions.push_back(at);
+                rope.push_back(line);
+                const std::size_t token_at = static_cast<std::size_t>(at) + 1;
+                if (prompt != 0 && token_at < media_n && sequence.media_columns[token_at] >= 0) {
+                    const std::int32_t source      = sequence.media_columns[token_at];
+                    const std::int32_t cell_column = column + q;
+                    if (!vision_runs.empty() &&
+                        vision_runs.back().source + vision_runs.back().count == source) {
+                        ++vision_runs.back().count;
+                    } else {
+                        vision_runs.push_back({.source = source,
+                                               .count  = 1,
+                                               .offset = static_cast<std::int32_t>(scatter.size())});
+                    }
+                    scatter.push_back(cell_column);
+                }
             }
+            MtpPart part{&sequence, column, cells, first};
+            if (part_axes) {
+                part.axes = static_cast<const std::int32_t*>(mtp_axes.p) + axes.size();
+                axes.insert(axes.end(), axes_of_cells.begin(), axes_of_cells.end());
+            }
+            parts.push_back(part);
+            ids.insert(ids.end(), c.tokens.begin() + (kept ? 0 : 1), c.tokens.end());
             n += cells;
         }
-        // The stacks the next cells start from, once the casts above have read the old ones.
+        // The stacks the next cells start from, once the casts above have read the old ones, and
+        // the RoPE axes the kept stack's position rotates at for draft step zero.
         for (const Committed& c : committed) {
             if (!c.sequence->mtp_follows || c.count == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(c.sequence->mtp_pending.p,
+            SequenceState& sequence = *c.sequence;
+            CUDA_CHECK(cudaMemcpyAsync(sequence.mtp_pending.p,
                                        rank.stack + width * std::size_t(c.column + c.count - 1),
                                        width * 4, cudaMemcpyDeviceToDevice, rank.stream));
+            const std::uint32_t last = c.position + c.count - 1;
+            const std::size_t prompt = sequence.media_rope.size() / 3;
+            if (prompt != 0 && std::size_t(last) < prompt) {
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    sequence.mtp_pending_rope[axis] =
+                        sequence.media_rope[axis * prompt + std::size_t(last)];
+                }
+                sequence.mtp_pending_axes = true;
+            } else {
+                const std::int32_t line = static_cast<std::int32_t>(last) + sequence.rope_delta;
+                sequence.mtp_pending_rope = {line, line, line};
+                sequence.mtp_pending_axes = false;
+            }
         }
         if (n == 0) { return; }
         if (hybrid) { hybrid->begin(cancelled, !warming); }
-        stage_mtp(ids, 0, positions, 0);
+        stage_mtp(ids, 0, positions, 0, rope, 0, axes, 0, scatter, 0);
         if (misses) { misses->keep_alive(); }
         mtp_pass(parts, n, static_cast<const std::int32_t*>(mtp_ids.p),
-                 static_cast<const std::int32_t*>(mtp_positions.p), false);
+                 static_cast<const std::int32_t*>(mtp_positions.p),
+                 static_cast<const std::int32_t*>(mtp_rope.p), vision_runs, false);
         if (hybrid) { hybrid->finish(); }
     }
 
@@ -3882,19 +4012,33 @@ struct Executor::Impl {
         }
         RankBinding bind(device, model.head_rank());
         RankState& rank = ranks[model.head_rank()];
-        // Step i's cell of a sequence sits at its position - 1 + i and pairs the stack before it
-        // (the kept one at step 0) with the step's token (the anchor at step 0).
-        std::vector<std::int32_t> positions(k * b);
+        // Step i's cell of a sequence sits at its position - 1 + i, pairs the stack before it
+        // (the kept one at step 0) with the step's token (the anchor at step 0), and rotates at
+        // that position plus the prompt's rope delta; step zero of a media prompt uses the kept
+        // stack's prompt axes instead.
+        std::vector<std::int32_t> positions(k * b), rope(k * b), pending_axes(3 * b, 0);
         std::vector<MtpPart> parts;
+        bool any_pending_axes = false;
         for (std::size_t j = 0; j < b; ++j) {
             const std::uint32_t first = drafting[j]->position - 1;
             for (std::size_t i = 0; i < k; ++i) {
                 positions[i * b + j] = static_cast<std::int32_t>(first + i);
+                rope[i * b + j] =
+                    static_cast<std::int32_t>(first + i) + drafting[j]->rope_delta;
+            }
+            const bool has_axes = drafting[j]->mtp_pending_axes;
+            if (has_axes) {
+                any_pending_axes = true;
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    pending_axes[j * 3 + axis] = drafting[j]->mtp_pending_rope[axis];
+                }
             }
             parts.push_back({drafting[j], std::int32_t(j), 1, first});
         }
         if (hybrid) { hybrid->begin(cancelled, !warming); }
-        stage_mtp(anchors, 0, positions, 0);
+        stage_mtp(anchors, 0, positions, 0, rope, 0,
+                  any_pending_axes ? std::span<const std::int32_t>(pending_axes) : std::span<const std::int32_t>{},
+                  0);
         if (draft_prefetch) {
             std::vector<NgramContext> contexts;
             for (const auto* sequence : drafting) { contexts.push_back(sequence->context); }
@@ -3902,6 +4046,8 @@ struct Executor::Impl {
         }
         auto* ids        = static_cast<std::int32_t*>(mtp_ids.p);
         const auto* at   = static_cast<const std::int32_t*>(mtp_positions.p);
+        const auto* road = static_cast<const std::int32_t*>(mtp_rope.p);
+        const auto* rax  = static_cast<const std::int32_t*>(mtp_axes.p);
         const auto n     = static_cast<std::int32_t>(b);
         const auto second = [&](std::size_t i) {
             return draft_prefetch ? static_cast<std::int32_t*>(ngram_prefetch_tokens.p) + i * b
@@ -3921,7 +4067,11 @@ struct Executor::Impl {
             } else {
                 stage_hidden(rank.stack, n, 0);
             }
-            mtp_pass(parts, n, ids + i * b, at + i * b, true);
+            for (std::size_t j = 0; j < b; ++j) {
+                parts[j].axes = i == 0 && drafting[j]->mtp_pending_axes ? rax + j * 3 : nullptr;
+            }
+            mtp_pass(parts, n, ids + i * b, at + i * b, road + i * b,
+                     std::span<const MediaRun>{}, true);
             mtp_head(n, ids + (i + 1) * b, second(i), confidence ? confidence + i * b : nullptr);
         };
         const auto prefetch = [&](std::size_t i) {
@@ -3954,7 +4104,7 @@ struct Executor::Impl {
         };
         if (misses) { misses->keep_alive(); }
         auto* host     = static_cast<std::int32_t*>(mtp_staging->data());
-        auto* logprobs = reinterpret_cast<float*>(host + mtp_ids.bytes / 4);
+        auto* logprobs = reinterpret_cast<float*>(host + 7 * (mtp_ids.bytes / 4));
         std::vector<std::uint32_t> lengths(b, static_cast<std::uint32_t>(k));
         std::size_t ran = k;
         if (confidence == nullptr || extents.empty()) {
@@ -4210,7 +4360,9 @@ struct Executor::Impl {
         // Snapshots hold text prompts only: a media prompt is not reused.
         sequence.media_columns.clear();
         sequence.media_rope.clear();
-        sequence.rope_delta = 0;
+        sequence.rope_delta       = 0;
+        sequence.mtp_pending_axes = false;
+        sequence.mtp_pending_rope = {};
     }
 
     // One region of a sequence image, on its rank: device memory, or a streamed layer's host copy.
@@ -4323,10 +4475,12 @@ struct Executor::Impl {
         forget_streamed_kv(sequence);
         sequence.position    = image.position;
         sequence.context     = image.context;
-        sequence.mtp_follows = mtp && image.mtp_follows;
+        sequence.mtp_follows      = mtp && image.mtp_follows;
         sequence.media_columns.clear();
         sequence.media_rope.clear();
-        sequence.rope_delta = 0;
+        sequence.rope_delta       = 0;
+        sequence.mtp_pending_axes = false;
+        sequence.mtp_pending_rope = {};
     }
 
     // Copies the recurrent state between a sequence and a snapshot on the layers' streams, and
