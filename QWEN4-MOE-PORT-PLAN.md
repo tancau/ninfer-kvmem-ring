@@ -1460,3 +1460,40 @@ runtime 1.93 GiB、媒体缓存后缀命中 916 与看板实时刷新。
 
 后续可做（未实施）：QSA sparse attention 预填内核（19.5s，NVFP4 KV 每 query 重复解量化）
 与 hyper generic 的小 token（decode/verify）专用 Q8 GEMV 路径（避免每步解量化 8MB 权重）。
+
+## 第三轮阶段 18：decode/verify hyper-connection 窄 token Q8 直读路径（2026-12-23，否决）
+
+动机：阶段 17 后继续 profiling 发现 decode/verify（tokens≤8）的通用 2048/256 hyper 路径每次
+调用都把 Q8 down/up 解量化成 BF16（每读约 8MB 写回 + 2 个 cuBLAS GEMM + 多个小 kernel），
+每层 2 次/每轮 40 层。已有 2560/320 窄 token 路径直接读 Q8；把该思路模板化到 2048/256。
+
+原型与微基准（`hyper_connection.cu`，已回退，patch 存临时目录
+`hyper-narrow-q8-rejected.patch`）：
+- 将 `hc_down_narrow_q8_kernel` / `hc_up_mix_q8_kernel` 模板化为 Hidden/Lowrank；为
+  2048/256 增加 tokens≤8 的 Q8 直读路径（`narrow_q8_products`），保留 2560/320 原行为。
+- `hyper_connection` 单元测试 PASS（2048/256 Q8、graph、fused write-read、BF16 round 变体）。
+- 微基准（Q8 2048/256）：T=1 read 0.1048→0.0293ms、write_read 0.1307→0.0366ms
+  （约 3.6×）；T=5 read 0.1381→0.0443ms、write_read 0.1174→0.0429ms。
+
+引擎 A/B（8092 nvfp4、host-cache1536，base=7211da58 与新路径可执行文件同窗口）：
+- 计数 decode 96.5/96.4 → **107.4/107.3 tok/s（+11.3%）**
+- 散文 60.8/60.7 → **77.8/77.8 tok/s（+28.0%）**，MTP 接受 51.1%→59.9%
+- 16K needle decode 52.3/53.9 → **59.2/63.6 tok/s**，needle 命中 True
+- copyedit 111.8 → **130.0 tok/s（+16.3%）**，rename/lines 校验通过
+- workspace 883 MiB、KV runtime 1.93 GiB 不变。
+
+质量门（8092 nvfp4 生产同配，单引擎同启）：
+- 第一版 FP32 精确 Q8：GSM8K **99/100**，MMLU **86/100**（基线 89），
+  HumanEval **28/30**（基线 30/30，失败 129/163）——**未过质量门**。
+- 第二版复现宽路径的 BF16 中间舍入（Q8 权重/归一化激活/low/up 输出四舍五入到 BF16）：
+  单元测试 PASS；对拍窄路径 vs 宽路径 T=5：inject **逐位相等**，mixed **7/10240 个 BF16
+  元素差 1 ulp**（FP32 累加顺序差异）；靶向回归 HumanEval 129/163 恢复 PASS，但 MMLU
+  5/11/53 仍 MISS（基线这三题正确）。未再跑完整门（靶向已确认不回基线）。
+
+否决原因：宽路径的 BF16 cuBLAS 张量核累加顺序无法用标量 GEMV 逐位复现，哪怕 0.07% 的
+1-ulp mixed 差异也会在多 token 生成中改变少数 MMLU/HumanEval 决策；“不降质量”要求不能
+接受。**回退，不合入**。另测 QSA sparse attention 最大 shared carveout：qsa_attn
+19.22→19.01s（约 −1%，噪声级），同样未保留。
+如未来重启此方向：保持 cuBLAS 精确数学、把反量化后的 BF16 权重缓存到持久显存（80 个
+hyper bank 约 640 MiB，估计 decode +5–7%，但会压缩专家缓存），或复刻 cuBLAS MMA 累加
+顺序；两者成本/收益需再权衡。
