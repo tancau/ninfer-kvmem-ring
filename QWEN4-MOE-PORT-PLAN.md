@@ -888,3 +888,36 @@ DiskKvGiB（默认安装目录 disk-kv，16 GiB）并说明磁盘上含对话上
 - 阶段 4 不直接改生产；首选后续预研排序：1) 弹性 KV VMM + `KvExpertLoan` 借槽给
   Qwen4 专家缓存；2) L2 host KV 停车（低优先级）；3) DFlash2（远期/需外部权重）。
 
+## 第三轮阶段 4 原型：弹性 KV VMM + 弹性专家槽（2026-12-22，原型可用但暂不采用）
+
+按阶段 4 调研落地了 `--elastic-kv` 原型（默认关闭，未合并）：
+- Qwen4 稀疏注意力层的 dense-device KV 平面改为固定 VA 的 `GrowableRegion`，在 pass /
+  MTP catch-up / draft / image load 前按已到达位置按需 map 并清零新 granule；MTP 层同步处理。
+- `ExpertCache` 每层槽改为 growable region（固定 VA），`grow` 按需映射新槽；新增
+  `shrink_elastic(bytes)` 在 KV 需要内存（free < need + 256 MiB 预留）时从槽尾解除映射
+  释放 physical granule，槽中专家回退 host table；保留原有 slot pool 借贷/回收流程。
+- 修正阶段 4 调研的估算：生产日志“KV runtime 1.90 GiB”其实是 state 1070 MiB +
+  workspace 877 MiB；真正可释放的 dense KV payload 是日志里的 **830 MiB**（state 1070 内），
+  所以理论上限是 +~700 slots（+16–18%），不是 +20–30%。
+
+原型实测（8092，同配方 base vs `--elastic-kv`）：
+- 启动：slots **3978→4611（+633，+15.9%）**，expert cache 4532→5252 MiB，
+  workspace 877 MiB 不变（pool 借贷保留），free ~747 MiB。
+- 命中：test_mtp 路由 pair 命中 60.6%→65.4%（+4.8pp），拷贝量 8.07→7.38 GB；
+  copyedit 稳态 95.8%→97.0–97.1%；工具 62.8%→69.8%。
+- 速度：计数 92.0→92.3（+0.3%）；散文 65.3→60.9（−6.7%，MTP 接受率轨迹也不同
+  54.4%→49.2%，输出轨迹有差异）；16K needle decode 52.4→46.2（−11.8%，仅 26 个
+  输出 token；prefill 1124→1177 +4.7%，命中不变）；copyedit 113.0→115.6 /
+  118.2→116.2 / 118.1→116.3（基本持平）；工具 find-cache wall 2.3→4.2s
+  （TTFT 1.1→3.0s，单次异常待复现），rename/compute-sum 持平。
+- 长上下文正确性：16K/64K/100K needle 均命中；64K base decode 43.6/prefill 1159
+  vs elastic 42.4/1158（几乎持平，64K 命中率两边相同 904k/2697k）；100K 触发 shrink
+  （slots 4611→4471），needle 命中、请求后短请求正常。
+- 结论：机制跑通（按需 KV、可回落专家缓存、100K 不 OOM），但 +16% 槽位没有转化为
+  端到端 decode 收益（现有 ExpertTier side-stream 交换把 miss 成本隐藏了，当前负载
+  不在专家缓存瓶颈上），且 VMM/shrink 带来复杂度和未解释的单次工具 TTFT 异常；
+  **暂不采用，不合并**。原型 patch 保存在临时目录
+  `qwen4-link/elastic-kv-prototype.patch`。若未来重启此方向，应先找 miss-bound 负载
+  （媒体 t=1 解码、低匹配 profile/新领域）并补 reset 后 KV trim/缓存 regrow 与
+  disk-kv 水合回归。
+
