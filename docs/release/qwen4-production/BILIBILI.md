@@ -16,7 +16,7 @@
 ## 下载
 
 - 一键部署包（自动拉源码、编译、下载模型、转换、启动）：
-  `https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v16.zip`
+  `https://raw.githubusercontent.com/tancau/ninfer-kvmem-ring/qwen4-moe-tier0/docs/release/qwen4-production/qwen4-oneclick-deploy-v17.zip`
 - 完整代码：
   `https://github.com/tancau/ninfer-kvmem-ring/tree/qwen4-moe-tier0`
 - 本视频与封面：
@@ -34,7 +34,7 @@
 约 40GB 下载、80GB 磁盘；`-DryRun` 只检测不执行，`-SkipBuild/-SkipModel/-SkipConvert/-SkipStart` 可分阶段跳过。
 
 **已有模型和引擎**：编辑 `config.ps1` 后双击 `start-qwen4.bat`；`stop-qwen4.bat` 停止。
-包内已内置 `--host-cache-mib 512`（否则约 43 个不同 prompt 后 pinned OOM），默认开思考、vision、MTP。
+包内已内置有界 `--host-cache-mib 1536`（>100K 媒体前缀缓存约 0.8–1.1 GiB/镜像；无界则约 43 个不同 prompt 后 pinned OOM），默认开思考、vision、MTP。
 
 ## 章节（可贴到 B 站简介）
 
@@ -75,7 +75,8 @@
 长上下文（Qwen4 单引擎）：2K 90.7、15K 87.3、32K 60.8、64K 47.4、256K 33.5 tok/s。
 
 稳定性：pinned host 的 hybrid prefix cache 无上限，约 43 个不同 prompt 后引擎退出；
-加 `--host-cache-mib 512` 后 60/60 连续压测通过。
+加有界 `--host-cache-mib`（原 512）后 60/60 连续压测通过；阶段 11 调至 1536 以缓存
+>100K 媒体镜像，仍为有界预算。
 
 说明：对比对象为本机原生产 Bonsai 2.5 27B（PQ2 三值）；所有数据为同机实测。
 该权重开思考时答案在 reasoning_content、content 为空，客户端需读取 reasoning 字段。

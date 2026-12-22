@@ -1349,9 +1349,12 @@ struct Qwen4ExpCore::Impl {
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
-    // closed at, and where it ended. `media_prompt` gives the media key of those prefixes.
+    // closed at, and where it ended. `media_prompt` gives the media key of those prefixes; a
+    // media prompt keeps only the turn-closure anchor (the canonical next-turn prefix), as its
+    // context image is about a gigabyte at 100K tokens and the endpoint rarely serves a prefix.
     void retire(std::uint32_t s,
-                const models::qwen3_5::PreparedPromptData* media_prompt = nullptr) {
+                const models::qwen3_5::PreparedPromptData* media_prompt = nullptr,
+                bool anchor_only = false) {
         Slot& slot          = slots[s];
         const auto key_for  = [&](const std::vector<TokenId>& tokens) {
             return media_prompt != nullptr ? prefix_media_key(*media_prompt, tokens.size()) : 0ULL;
@@ -1362,7 +1365,7 @@ struct Qwen4ExpCore::Impl {
             store_image(s, slot.anchor, &slot.snapshot, PrefixReusePath::PrivateTurnClosure,
                         key_for(slot.anchor));
         }
-        if (slot.fed != slot.anchor && !slot.disposable) {
+        if (!anchor_only && slot.fed != slot.anchor && !slot.disposable) {
             store_image(s, slot.fed, nullptr, PrefixReusePath::PrivateEndpoint, key_for(slot.fed));
         }
     }
@@ -1893,7 +1896,7 @@ struct Qwen4ExpCore::Impl {
             // Keep its media-keyed states before clearing the live slot (media tokens alone do
             // not identify the state).
             if (reuse_prefixes && r.reusable) {
-                retire(r.slot, &models::qwen3_5::PreparedPromptAccess::view(r.prompt));
+                retire(r.slot, &models::qwen3_5::PreparedPromptAccess::view(r.prompt), r.media);
             }
             slot.fed.clear();
             slot.anchor.clear();
@@ -1996,8 +1999,13 @@ struct Qwen4ExpCore::Impl {
         r.prefilled += n;
         if (reuse_prefixes && r.reusable &&
             std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
-            store_image(r.slot, slot.fed, nullptr, PrefixReusePath::SharedStablePrefix,
-                        prefix_media_key(prompt_data, r.prefilled));
+            const std::uint64_t media_key = prefix_media_key(prompt_data, r.prefilled);
+            // A media-bearing shared prefix is skipped: the turn-closure anchor already serves
+            // the next turn, and each 100K-token context image is about a gigabyte.
+            if (!r.media || media_key == 0) {
+                store_image(r.slot, slot.fed, nullptr, PrefixReusePath::SharedStablePrefix,
+                            media_key);
+            }
         }
         if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
             executor.snapshot(r.slot, slot.snapshot);

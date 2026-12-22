@@ -1191,3 +1191,53 @@ reasoning 哈希 6/6 完全一致）：
 上线：源码合入并重编 `ninfer-serve.exe`；生产以新二进制重启并验证
 8082/8081/8080 全 200。无需新增参数。
 
+## 第三轮阶段 11：>100K 媒体前缀缓存（2026-12-22，上线）
+
+问题：生产历史 7 条 >100K 媒体请求（115-124K token，消息数 102-116 递增）此前无法命中
+前缀缓存：阶段 7/9/10 的媒体镜像在 102,769 prompt 时约 **843 MB**（920 token 时约
+72 MB，线性约 7.7 KiB/token + ~65 MB 固定），超过 `--host-cache-mib 512` 的上限，
+`store_image` 直接放弃。
+
+排查（8092，`--host-cache-mib 1536`，阶段 7 代码但尚未做 anchor-only）：
+- 102,769-token 媒体首轮：prefill 82.3s；一次请求竟产生 6 张 ~843 MB 镜像
+  （`shared_at` 周边多个媒体边界 + anchor + endpoint，d2h 累计 5.06 GB，5 个写到磁盘）。
+- 次轮命中 102765/102802 token，但匹配的 anchor 已被挤到磁盘；磁盘恢复 843 MB 使
+  TTFT **10.97s**、wall 14.24s（仍比无缓存 82.86s/83.7s 快，但可更好）。
+
+改动：
+- `qwen4_exp_core.cpp`：媒体请求只保留 turn-closure anchor 镜像
+  （`retire(..., anchor_only=r.media)`，不再存 endpoint）；`prefill_step` 的 shared_at
+  存储跳过含媒体的前缀（`prefix_media_key != 0`），仅保留纯文本共享前缀（key=0）。
+  这样每个媒体请求只写 1 张镜像，活跃会话的 anchor 留在 host、旧会话镜像溢出到磁盘。
+- 生产配置 `--host-cache-mib 512 → 1536`（`Start-Qwen4-Prod.ps1` 与部署包默认同步）：
+  1536 MiB 有界 pinned host 预算能放下一张最大上下文媒体镜像（131K 约 1.08 GiB），
+  不再需要 1 GB+ 多份），避免 WDDM 无界 pinned OOM 的同时让活跃 >100K 媒体状态驻留 host。
+- 无需新启动旗标；媒体 key/磁盘 `NFNXIMG2` 格式与旧缓存扫描兼容不变。
+
+验证（8092，102,769-token 媒体 prompt，`long-messages-98k` + 红圈大图）：
+- 首轮：prefill **81.75s**，TTFT 82.86s，wall 83.7s，out 43，内容含 `BLUE-FALCON-7391`/`Red`；
+  仅存 1 张 anchor（843 MB），host 驻留（d2h 2 次来自首轮+次轮各自 anchor）。
+- 次轮同图文本追问（prompt 102,802）：**hit 102,765 / 99.96%**，computed 37，
+  path `private_turn_closure`，TTFT **0.33s**（prefill 0.28s，vision 0，843 MB h2d
+  恢复约 0.05s），wall **0.85s**，内容 `Yes.` 正确。
+- 对比：同配置未做 anchor-only 时 TTFT 10.97s / wall 14.24s；无缓存基线 TTFT 82.86s /
+  wall 83.7s。即 >100K 媒体次轮 TTFT 约 **250×**、wall 约 **98×**。
+- 风险与边界：host cache 1536 MiB 为有界预算（不同于旧版无界 3 GB+ pinned OOM）；
+  单会话活跃 anchor 驻留 host，多会话切换时旧镜像走磁盘（恢复约 10s 级，仍远快于
+  80s 级 prefill）。>64K 媒体 MTP 仍按阶段 6 关闭。
+
+看板修复（用户反馈数据滞后）：
+- 根因：看板 HTML 仍写死阶段 1 的 rk2v4-e8 A/B、v15、旧质量数字；`status()` 仍用
+  `abkv2q-*.log` 判断测试状态；`parse_engine_log` 每次读完整日志；`/api/status` 无
+  `Cache-Control`；且本阶段/质量门测试期间生产按流程暂停，看板正确显示“生产未运行”
+  但用户看到的是旧内容。
+- 修复 `dashboard_server.py`：更新质量卡（GSM8K-100 96%、MMLU-100 85%、HumanEval-30
+  30/30、媒体 QA 6/6）、阶段 3/5/6/7/9/10/11 成果与历程、配置快照（reserve 512、
+  host-cache-mib 1536、v16）；去掉旧 A/B 卡片与 ab 接口；`status()` 用 4 路并发健康检查
+  并 8092 实时识别测试；引擎日志只读首 256 KB（cache/capacity/status）与尾 256 KB
+  （tail）；请求缓存键改为 `(mtime_ns, size)`；响应加 `no-store`；前端 3 秒刷新；
+  生产恢复后实时显示 8080/8081/8082 全绿。
+
+上线：源码合入并重编 `ninfer-serve.exe`；生产配置 1536 与部署包同步；生产重启后验证
+8082/8081/8080 全 200 与看板 8099 实时刷新。
+
