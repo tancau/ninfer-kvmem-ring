@@ -728,8 +728,11 @@ struct Executor::Impl {
     // rows while every chunk of a span passes a layer before any passes the next. span_tokens is 0
     // when spans are off.
     static constexpr std::uint32_t kSpanChunks = 8;
+    // Tokens one batched hyper-connection read/write covers inside a span (at least one chunk).
+    static constexpr std::uint32_t kHyperTileTokens = 1024;
     std::uint32_t span_tokens = 0;
     DeviceBuffer span_stack, span_positions, span_rope, span_rows, span_mrope;
+    DeviceBuffer span_attn_y; // one hyper tile's attention outputs, BF16 [hidden, tile]
     // A span's n-gram rows, read in one batch while its layers before the first PLE layer run.
     std::unique_ptr<PinnedHostBuffer> span_host_rows;
     std::vector<std::uint64_t> span_row_ids;
@@ -747,6 +750,8 @@ struct Executor::Impl {
     // Q4_PREFILL_PROFILE: per-span CUDA event timings of attention, experts and the rest.
     bool prefill_profile = false;
     std::vector<cudaEvent_t> span_events;
+    std::vector<cudaEvent_t> detail_events;
+    std::size_t detail_max_chunks = 0;
     double profile_att_ms = 0.0, profile_moe_ms = 0.0, profile_total_ms = 0.0;
     std::uint32_t profile_spans = 0, profile_tokens = 0;
 
@@ -942,6 +947,9 @@ struct Executor::Impl {
             for (cudaEvent_t event : span_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
+            for (cudaEvent_t event : detail_events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
+            }
         }
     }
 
@@ -1115,10 +1123,17 @@ struct Executor::Impl {
 
     [[nodiscard]] std::size_t workspace_bytes(std::size_t rank) const {
         const std::int32_t t = static_cast<std::int32_t>(options.prefill_chunk);
+        std::uint32_t hyper_tokens = options.prefill_chunk;
+        if (const std::uint32_t span = planned_span_tokens(); span != 0) {
+            const std::uint32_t tile_chunks =
+                std::max<std::uint32_t>(1, kHyperTileTokens / std::max<std::uint32_t>(1, options.prefill_chunk));
+            const std::uint32_t tile_capacity = tile_chunks * options.prefill_chunk;
+            hyper_tokens = std::max(hyper_tokens, std::min(span, tile_capacity));
+        }
         std::size_t bytes    = ops::hyper_connection_read_workspace_bytes(
             static_cast<std::int32_t>(config.hc_count),
             static_cast<std::int32_t>(config.hidden_size),
-            static_cast<std::int32_t>(config.hc_lowrank), t);
+            static_cast<std::int32_t>(config.hc_lowrank), static_cast<std::int32_t>(hyper_tokens));
         bytes = std::max(
             {bytes, ops::moe_experts_gguf_workspace_bytes(t),
              ops::moe_route_workspace_bytes(t, static_cast<std::int32_t>(config.num_experts))});
@@ -2370,10 +2385,13 @@ struct Executor::Impl {
     }
 
     void run_gdn(const LayerPlan& plan, std::size_t index, LayerState& state, RankState& rank,
-                 const Part& part) {
+                 const Part& part, cudaEvent_t* phase_events = nullptr) {
         const GdnPlan& g     = *plan.gdn;
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
+        const auto mark      = [&](int event) {
+            if (phase_events != nullptr) { CUDA_CHECK(cudaEventRecord(phase_events[event], s)); }
+        };
         const auto t         = part.count;
         const auto h         = static_cast<std::int32_t>(config.hidden_size);
         const auto kd =
@@ -2401,10 +2419,13 @@ struct Executor::Impl {
         Tensor ga(rank.c, DType::BF16, {nv, t});
         Tensor gb(static_cast<std::byte*>(rank.c) + round_up(std::uint64_t(nv) * t * 2),
                   DType::BF16, {nv, t});
+        mark(0);
         project(g.qkv, mixed, qkv, ws, s);
         project(g.z, mixed, z, ws, s);
         project(g.a, mixed, ga, ws, s);
         project(g.b, mixed, gb, ws, s);
+        mark(1);
+        mark(2);
         // Convolution in place of the projections' q/k/v planes.
         auto* conv_out = static_cast<std::byte*>(rank.d);
         Tensor q(conv_out, DType::BF16, {kd, t});
@@ -2419,6 +2440,8 @@ struct Executor::Impl {
         Tensor beta(static_cast<std::byte*>(rank.g) + round_up(std::uint64_t(nv) * t * 4),
                     DType::FP32, {nv, t});
         ops::gdn_gating(ga, gb, g.a_log, g.dt_bias, gate, beta, s);
+        mark(3);
+        mark(4);
         Tensor q3(q.data, DType::BF16, {dh, nk, t}), k3(k.data, DType::BF16, {dh, nk, t});
         Tensor v3(v.data, DType::BF16, {dh, nv, t});
         Tensor o(rank.f, DType::BF16, {dh, nv, t});
@@ -2437,6 +2460,8 @@ struct Executor::Impl {
             auto scope = ws.scope();
             ops::gated_delta_net(q3, k3, v3, gate, beta, scale, true, ws, ssm, o, s);
         }
+        mark(5);
+        mark(6);
         Tensor rows_o(rank.f, DType::BF16, {dh, nv * t});
         Tensor rows_z(rank.b, DType::BF16, {dh, nv * t});
         Tensor gated_rows(rank.a, DType::BF16, {dh, nv * t});
@@ -2445,6 +2470,7 @@ struct Executor::Impl {
         const Tensor gated(rank.a, DType::BF16, {vd, t});
         Tensor y(columns(rank.y, h, part.column, 2), DType::BF16, {h, t});
         project(g.output, gated, y, ws, s);
+        mark(7);
     }
 
     // Where a sparse-attention layer finds its positions and keeps its indexer state. By default
@@ -2481,10 +2507,13 @@ struct Executor::Impl {
     }
 
     void run_qsa(const LayerPlan& plan, LayerState& state, RankState& rank, const Part& part,
-                 const AttentionInputs& in) {
+                 const AttentionInputs& in, cudaEvent_t* phase_events = nullptr) {
         const QsaPlan& a     = *plan.qsa;
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
+        const auto mark      = [&](int event) {
+            if (phase_events != nullptr) { CUDA_CHECK(cudaEventRecord(phase_events[event], s)); }
+        };
         const auto t         = part.count;
         const auto h         = static_cast<std::int32_t>(config.hidden_size);
         const auto d         = static_cast<std::int32_t>(config.head_dim);
@@ -2499,6 +2528,7 @@ struct Executor::Impl {
         Tensor index(in.index != nullptr ? in.index
                                          : kv + 2 * round_up(std::uint64_t(d) * nk * t * 2),
                      DType::BF16, {a.index.rows, t});
+        mark(0);
         project(a.query, mixed, q, ws, s);
         project(a.gate, mixed, gate, ws, s);
         project(a.key, mixed, k, ws, s);
@@ -2560,6 +2590,8 @@ struct Executor::Impl {
             ops::kv_cache_append(ko, v3, positions, read, s);
             rank.kv_staged_end = in.first + std::uint32_t(t);
         }
+        mark(1);
+        mark(2);
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
         Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
         Tensor tail(in.tail, DType::FP32,
@@ -2579,6 +2611,8 @@ struct Executor::Impl {
         if (pooled_read) {
             ops::kv_stream_resolve(state.map, first, selected, counts, cache, read, s);
         }
+        mark(3);
+        mark(4);
         Tensor attention(rank.f, DType::BF16, {d, nq, t});
         {
             auto scope = ws.scope();
@@ -2592,10 +2626,13 @@ struct Executor::Impl {
             ops::kv_stream_evict(state.map, block(in.first),
                                  block(in.first + std::uint32_t(t) - 1) + 1, s);
         }
+        mark(5);
+        mark(6);
         Tensor flat(rank.f, DType::BF16, {d * nq, t});
         ops::sigmoid_mul(gate, flat, s);
         Tensor y(columns(rank.y, h, part.column, 2), DType::BF16, {h, t});
         project(a.output, flat, y, ws, s);
+        mark(7);
     }
 
     void run_ple(const LayerPlan& plan, LayerState& state, RankState& rank, const Part& part) {
@@ -3076,9 +3113,15 @@ struct Executor::Impl {
         span_rope      = DeviceBuffer(std::size_t(tokens) * 4);
         span_mixed     = DeviceBuffer(std::size_t(tokens) * config.hidden_size * 2);
         span_inject    = DeviceBuffer(std::size_t(tokens) * config.hc_count * 4);
+        const std::uint32_t tile_chunks = std::max<std::uint32_t>(
+            1, kHyperTileTokens / std::max<std::uint32_t>(1, options.prefill_chunk));
+        const std::size_t hyper_capacity = std::min<std::size_t>(
+            tokens, std::size_t(tile_chunks) * options.prefill_chunk);
+        span_attn_y = DeviceBuffer(hyper_capacity * config.hidden_size * 2);
         span_mrope     = DeviceBuffer(std::size_t(tokens) * 3 * 4);
         std::uint64_t bytes = span_stack.bytes + span_positions.bytes + span_rope.bytes +
-                              span_mixed.bytes + span_inject.bytes + span_mrope.bytes;
+                              span_mixed.bytes + span_inject.bytes + span_mrope.bytes +
+                              span_attn_y.bytes;
         if (table) {
             span_row_bytes = std::size_t(config.ngram_heads()) * options.ngram->layout.row_bytes;
             span_rows      = DeviceBuffer(std::size_t(tokens) * span_row_bytes);
@@ -3194,6 +3237,10 @@ struct Executor::Impl {
         if (profile && span_events.empty()) {
             span_events.assign(3 * layers.size() + 2, nullptr);
             for (cudaEvent_t& event : span_events) { CUDA_CHECK(cudaEventCreate(&event)); }
+            detail_max_chunks =
+                std::max<std::size_t>(1, span_tokens / std::max<std::uint32_t>(1, c));
+            detail_events.assign(layers.size() * detail_max_chunks * 8, nullptr);
+            for (cudaEvent_t& event : detail_events) { CUDA_CHECK(cudaEventCreate(&event)); }
         }
         const auto ev = [&](std::size_t index) { return span_events[index]; };
         if (profile) { CUDA_CHECK(cudaEventRecord(ev(0), st)); }
@@ -3249,6 +3296,7 @@ struct Executor::Impl {
         hint_next(sequence, next);
         void* const own_mixed   = rank.mixed;
         float* const own_inject = rank.inject;
+        void* const own_y       = rank.y;
         // Chunk k's MoE input and injection, kept between a layer's two phases.
         const auto chunk_planes = [&](std::size_t k) {
             rank.mixed  = static_cast<std::byte*>(span_mixed.p) + k * c * std::size_t(h) * 2;
@@ -3258,6 +3306,8 @@ struct Executor::Impl {
             // Each layer runs in two phases: attention over every chunk of the span, then the
             // experts over every chunk. The next layer's experts are copied into the pool while its
             // attention phase runs, so its first expert call rarely waits for them.
+            const std::size_t hyper_chunks = std::max<std::size_t>(
+                1, kHyperTileTokens / std::max<std::uint32_t>(1, static_cast<std::uint32_t>(c)));
             for (std::size_t i = 0; i < layers.size(); ++i) {
                 const LayerPlan& plan = layers[i];
                 LayerState& state     = sequence.layers[i];
@@ -3267,57 +3317,81 @@ struct Executor::Impl {
                     CUDA_CHECK(cudaMemcpyAsync(span_rows.p, span_host_rows->data(),
                                                n * span_row_bytes, cudaMemcpyHostToDevice, st));
                 }
-                for (std::size_t k = 0; k < chunks; ++k) {
-                    const std::int32_t t = count_of(k);
-                    const Part part{.sequence = &sequence, .column = 0, .count = t};
-                    CUDA_CHECK(cudaMemcpyAsync(rank.positions,
-                                               static_cast<std::int32_t*>(span_positions.p) + k * c,
-                                               std::size_t(t) * 4, cudaMemcpyDeviceToDevice, st));
-                    CUDA_CHECK(cudaMemcpyAsync(rank.rope,
-                                               static_cast<std::int32_t*>(span_rope.p) + k * c,
-                                               std::size_t(t) * 4, cudaMemcpyDeviceToDevice, st));
-                    if (plan.ple) {
+                if (plan.ple) {
+                    // The PLE injects into each chunk's stack before the layer's hyper read.
+                    for (std::size_t k = 0; k < chunks; ++k) {
+                        const std::int32_t t = count_of(k);
+                        const Part part{.sequence = &sequence, .column = 0, .count = t};
                         CUDA_CHECK(cudaMemcpyAsync(rank.rows,
                                                    static_cast<std::byte*>(span_rows.p) +
                                                        k * c * span_row_bytes,
                                                    std::size_t(t) * span_row_bytes,
                                                    cudaMemcpyDeviceToDevice, st));
+                        rank.stack = chunk_stack(k);
+                        run_ple(plan, state, rank, part);
                     }
-                    rank.stack = chunk_stack(k);
-                    chunk_planes(k);
-                    Tensor stack(rank.stack, DType::FP32, {h, hc, t});
-                    Tensor mixed(rank.mixed, DType::BF16, {h, t});
-                    Tensor inject(rank.inject, DType::FP32, {hc, t});
-                    if (plan.ple) { run_ple(plan, state, rank, part); }
+                }
+                // Hyper-connection reads and write-reads run over a whole tile of tokens at
+                // once: the token-wise ops share one set of weight dequantizations and larger
+                // GEMMs instead of repeating them per chunk.
+                for (std::size_t k0 = 0; k0 < chunks; k0 += hyper_chunks) {
+                    const std::size_t k1          = std::min(chunks, k0 + hyper_chunks);
+                    const std::size_t tile_tokens = std::min<std::size_t>(n, k1 * c) - k0 * c;
+                    const auto tile_count         = static_cast<std::int32_t>(tile_tokens);
+                    Tensor stack_tile(chunk_stack(k0), DType::FP32, {h, hc, tile_count});
+                    Tensor mixed_tile(static_cast<std::byte*>(span_mixed.p) +
+                                          k0 * c * std::size_t(h) * 2,
+                                      DType::BF16, {h, tile_count});
+                    Tensor inject_tile(static_cast<float*>(span_inject.p) +
+                                           k0 * c * std::size_t(hc),
+                                       DType::FP32, {hc, tile_count});
                     {
                         auto scope = rank.workspace->scope();
-                        ops::hyper_connection_read(stack, plan.attn_hc.weights(),
-                                                   config.rms_norm_eps, *rank.workspace, mixed,
-                                                   &inject, st);
+                        ops::hyper_connection_read(stack_tile, plan.attn_hc.weights(),
+                                                   config.rms_norm_eps, *rank.workspace, mixed_tile,
+                                                   &inject_tile, st);
                     }
-                    if (plan.gdn) {
-                        run_gdn(plan, i, state, rank, part);
-                    } else {
-                        const bool chunk_media =
-                            media_span && start + std::uint32_t(k * c) < prompt;
-                        mrope = chunk_media;
-                        if (chunk_media) {
-                            CUDA_CHECK(cudaMemcpyAsync(
-                                rank.mrope,
-                                static_cast<const std::int32_t*>(span_mrope.p) + k * c * 3,
-                                std::size_t(t) * 3 * 4, cudaMemcpyDeviceToDevice, st));
+                    for (std::size_t k = k0; k < k1; ++k) {
+                        const std::int32_t t = count_of(k);
+                        const Part part{.sequence = &sequence, .column = 0, .count = t};
+                        cudaEvent_t* const phase_events =
+                            profile ? &detail_events[(i * detail_max_chunks + k) * 8] : nullptr;
+                        CUDA_CHECK(cudaMemcpyAsync(rank.positions,
+                                                   static_cast<std::int32_t*>(span_positions.p) +
+                                                       k * c,
+                                                   std::size_t(t) * 4, cudaMemcpyDeviceToDevice, st));
+                        CUDA_CHECK(cudaMemcpyAsync(rank.rope,
+                                                   static_cast<std::int32_t*>(span_rope.p) + k * c,
+                                                   std::size_t(t) * 4, cudaMemcpyDeviceToDevice, st));
+                        rank.stack = chunk_stack(k);
+                        chunk_planes(k);
+                        rank.y = static_cast<std::byte*>(span_attn_y.p) +
+                                 (k - k0) * c * std::size_t(h) * 2;
+                        if (plan.gdn) {
+                            run_gdn(plan, i, state, rank, part, phase_events);
+                        } else {
+                            const bool chunk_media =
+                                media_span && start + std::uint32_t(k * c) < prompt;
+                            mrope = chunk_media;
+                            if (chunk_media) {
+                                CUDA_CHECK(cudaMemcpyAsync(
+                                    rank.mrope,
+                                    static_cast<const std::int32_t*>(span_mrope.p) + k * c * 3,
+                                    std::size_t(t) * 3 * 4, cudaMemcpyDeviceToDevice, st));
+                            }
+                            // The span holds the sequence at its start; chunk k begins k chunks on.
+                            AttentionInputs in = target_inputs(i, state, rank, part);
+                            in.first           = start + std::uint32_t(k * c);
+                            run_qsa(plan, state, rank, part, in, phase_events);
                         }
-                        // The span holds the sequence at its start; chunk k begins k chunks on.
-                        AttentionInputs in = target_inputs(i, state, rank, part);
-                        in.first           = start + std::uint32_t(k * c);
-                        run_qsa(plan, state, rank, part, in);
                     }
+                    rank.y = own_y;
                     {
                         auto scope = rank.workspace->scope();
+                        const Tensor attn_y(span_attn_y.p, DType::BF16, {h, tile_count});
                         ops::hyper_connection_write_read(
-                            stack, Tensor(rank.y, DType::BF16, {h, t}), inject,
-                            plan.mlp_hc.weights(), config.rms_norm_eps, *rank.workspace, mixed,
-                            &inject, st);
+                            stack_tile, attn_y, inject_tile, plan.mlp_hc.weights(),
+                            config.rms_norm_eps, *rank.workspace, mixed_tile, &inject_tile, st);
                     }
                 }
                 if (profile) { CUDA_CHECK(cudaEventRecord(ev(1 + 3 * i + 1), st)); }
@@ -3355,6 +3429,7 @@ struct Executor::Impl {
             span_hold   = false;
             rank.mixed  = own_mixed;
             rank.inject = own_inject;
+            rank.y      = own_y;
             // The head reads the last chunk's last rows.
             rank.stack       = chunk_stack(chunks - 1);
             const auto rows  = static_cast<std::int32_t>(logit_rows);
@@ -3391,6 +3466,7 @@ struct Executor::Impl {
             rank.stack  = own_stack;
             rank.mixed  = own_mixed;
             rank.inject = own_inject;
+            rank.y      = own_y;
             span_hold   = false;
             throw;
         }
@@ -3407,6 +3483,18 @@ struct Executor::Impl {
                 CUDA_CHECK(cudaEventElapsedTime(&ms, ev(1 + 3 * i + 1), ev(1 + 3 * i + 2)));
                 moe_ms += ms;
             }
+            double gdn_phase[4] = {}, qsa_phase[4] = {};
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                for (std::size_t k = 0; k < chunks; ++k) {
+                    const cudaEvent_t* const pe =
+                        &detail_events[(i * detail_max_chunks + k) * 8];
+                    for (int p = 0; p < 4; ++p) {
+                        float ms = 0.0F;
+                        CUDA_CHECK(cudaEventElapsedTime(&ms, pe[2 * p], pe[2 * p + 1]));
+                        (layers[i].gdn ? gdn_phase : qsa_phase)[p] += ms;
+                    }
+                }
+            }
             profile_att_ms += att_ms;
             profile_moe_ms += moe_ms;
             profile_total_ms += total_ms;
@@ -3414,8 +3502,11 @@ struct Executor::Impl {
             profile_tokens += static_cast<std::uint32_t>(n);
             std::fprintf(stderr,
                          "[prefill] span tokens=%zu total=%.1fms att=%.1fms (gdn=%.1f qsa=%.1f) "
-                         "moe=%.1fms other=%.1fms\n",
-                         n, total_ms, att_ms, gdn_ms, qsa_ms, moe_ms, total_ms - att_ms - moe_ms);
+                         "moe=%.1fms other=%.1fms gdn[proj=%.1f conv=%.1f dnet=%.1f out=%.1f] "
+                         "qsa[proj=%.1f idx=%.1f attn=%.1f out=%.1f]\n",
+                         n, total_ms, att_ms, gdn_ms, qsa_ms, moe_ms, total_ms - att_ms - moe_ms,
+                         gdn_phase[0], gdn_phase[1], gdn_phase[2], gdn_phase[3], qsa_phase[0],
+                         qsa_phase[1], qsa_phase[2], qsa_phase[3]);
             if (next.empty()) {
                 std::fprintf(stderr,
                              "[prefill] TOTAL spans=%u tokens=%u total=%.0fms att=%.0fms "

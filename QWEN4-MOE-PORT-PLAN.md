@@ -1414,3 +1414,49 @@ QSA indexer 评分/选择或 GDN/MoE 内核，属于高风险大工程，暂不�
    FP4 算力，又比 IQ3_XXS 更大、更占主机内存和 PCIe 带宽，投入（新 NVFP4 MoE 内核 +
    ModelOpt recipe）收益为负；**不启动实现**。仅在换原生 FP4 GPU 或精度驱动且用户
    明确接受更大足迹时再评估。
+
+## 第三轮阶段 17：>100K 媒体预填——hyper-connection 批量化（2026-12-23，已上线）
+
+细分 profiling（`Q4_PREFILL_PROFILE=1` 增加 run_gdn/run_qsa 内部 CUDA events；8092 nvfp4、
+chunk256、102,769-token 媒体 prompt，基线 81.31s）：
+- attention/GDN 59.57s（73.3%）、MoE 21.53s（26.5%）、其他 0.20s。
+- 内部细分：GDN=26.79s（proj 5.65 / conv 0.77 / dnet 1.59 / out 2.47），
+  QSA=32.78s（proj 1.91 / indexer 7.78 / **sparse attention 19.47** / out 0.76）；
+  **hyper-connection + PLE 等未细分项 19.17s（23.6%）**，是单项最大开销之一。
+- 原因：`forward_span` 对每个 256-token chunk 的每层各调用一次 `hyper_connection_read` 与
+  `hyper_connection_write_read`，每个 span 40 层 × 8 chunk × 2 = 640 次通用 2048/256
+  hyper 调用；每次通用路径都会重新解量化 Q8 down/up（约 8MB BF16 写回）并启动多组小
+  GEMM/kernel。
+
+改动（`executor.cpp`，仅 `forward_span` 的预填调用方式，不改算子数学/权重/格式）：
+- 每个 span 仍按层处理：先对 PLE 层的 chunk 依次 `run_ple`（把 PLE 注入 stack），
+  然后把 attention 阶段的各层按 **1024-token hyper tile**（4 个 chunk）批量执行：
+  1) 对整 tile 的连续 stack [hidden,4,tile] 调用一次 `hyper_connection_read` 生成
+     attention 的 mixed/inject；
+  2) 各 chunk 的 GDN/QSA 结果写入 `span_attn_y`（新增 BF16 tile buffer，1024 tokens，
+     约 4 MiB）对应切片；
+  3) 对整 tile 调用一次 `hyper_connection_write_read` 写回 stack 并生成 MoE 的
+     mixed/inject（inject 原地复用，generic 路径按流序安全）。
+- MoE 分组与 `hyper_connection_write` 保持原逻辑；`workspace_bytes` 为 hyper tile
+  1024 tokens 预留 workspace（现有峰值已覆盖，实际只多 4 MiB `span_attn_y`）。
+- 保留细分的 `Q4_PREFILL_PROFILE` 事件（默认关闭）。
+
+A/B（8092，nvfp4/chunk256，102,769-token 媒体 prompt，同构建口径）：
+- 基线 prefill 81.8s（prompt_ms 81868.7 / 81791.3ms；TTFT 82.1s）→ 批量化后
+  **prompt_ms 78992.5ms（prefill 78.65s，TTFT 79.19s，wall 79.46s）**，约 **−2.9s / −3.5%**；
+  分段：att 59.57→56.90s（hyper+PLE 19.17→16.94s），GDN 26.79→25.00s，QSA 32.78→31.90s，
+  MoE 21.53→21.38s。
+- 显存：state 1094 MiB、workspace **879→883 MiB**（+4，仅 span_attn_y），capacity
+  runtime 1.93 GiB、free 约 764–790 MiB；expert cache auto 在 4506–4549 MiB 波动。
+- 输出：content 尾部与基线一致（`The user asks two questions: 1`）；媒体 smoke 5 项：
+  small/large/longtext 均答 `Red`，describe 内容连贯一致，large2 命中 916 tokens（TTFT 48.8ms）；
+  large 920-token fresh prefill 869ms（1058 tok/s），longtext 2901-token 2213ms（1310 tok/s）。
+- 质量门（8092 nvfp4 生产同配）：GSM8K-100 **98/100**（misses 与阶段 12 完全相同：
+  12/87）、MMLU-100 **89/100**（misses 与阶段 12 完全相同）、HumanEval-30 **30/30**
+  （176s）；数值结果与阶段 12 nvfp4 基线逐题一致，质量不降。
+
+上线：提交并在干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 /
+runtime 1.93 GiB、媒体缓存后缀命中 916 与看板实时刷新。
+
+后续可做（未实施）：QSA sparse attention 预填内核（19.5s，NVFP4 KV 每 query 重复解量化）
+与 hyper generic 的小 token（decode/verify）专用 Q8 GEMV 路径（避免每步解量化 8MB 权重）。
