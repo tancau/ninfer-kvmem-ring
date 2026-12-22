@@ -4473,12 +4473,19 @@ struct Executor::Impl {
         }
         copy_image(image_regions(sequence, nullptr, image.position), pages, page_bytes, false);
         forget_streamed_kv(sequence);
-        sequence.position    = image.position;
-        sequence.context     = image.context;
+        sequence.position         = image.position;
+        sequence.context          = image.context;
         sequence.mtp_follows      = mtp && image.mtp_follows;
         sequence.media_columns.clear();
         sequence.media_rope.clear();
         sequence.rope_delta       = 0;
+        sequence.mtp_pending_axes = false;
+        sequence.mtp_pending_rope = {};
+    }
+
+    void set_rope_delta(std::uint32_t s, std::int32_t delta) {
+        SequenceState& sequence   = sequences.at(s);
+        sequence.rope_delta       = delta;
         sequence.mtp_pending_axes = false;
         sequence.mtp_pending_rope = {};
     }
@@ -4588,6 +4595,10 @@ SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapsho
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
                           std::span<std::byte* const> pages, std::size_t page_bytes) {
     impl_->load_image(sequence, image, pages, page_bytes);
+}
+
+void Executor::set_rope_delta(std::uint32_t sequence, std::int32_t delta) {
+    impl_->set_rope_delta(sequence, delta);
 }
 
 void Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,

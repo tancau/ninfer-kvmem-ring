@@ -1045,3 +1045,54 @@ embedding，未覆盖媒体 prompt 的三轴 mRoPE 以及 shift 一位后的 Vis
 8082/8081/8080 全 200。无需新增参数；部署包 v16 脚本兼容。媒体请求仍不启用
 prefix context cache（`reusable = identity.reusable && !media`），留待后续。
 
+## 第三轮阶段 7：媒体感知前缀缓存（2026-12-22，已上线）
+
+问题：所有媒体请求 `request->reusable = identity.reusable && !media`，命中恒为 0；生产历史
+12-18 01:47-01:58 有 26 条 msg=2..15、prompt 3.2K-10.6K、media=1 的多轮请求，每轮都从零
+重算完整 prefix（单轮 TTFT 8-20s）；而 context cache 只按 token ids 做 key，媒体占位 token
+相同但图片不同时不能安全复用。
+
+实现（`qwen4_exp_core.cpp` + `executor.h/.cpp`）：
+- `prefix_media_key(prompt, L)`：对每个 `content_digest`（媒体原始字节 SHA-256）+ modality +
+  grid + patch_count + timestamps + token_spans，按 token 起点排序累积 mix64（与主仓
+  `block_keys.cpp` 的 Vision key 同构）；无媒体前缀返回 0。`media_prefix_complete(prompt, L)`
+  要求所有媒体 span 都在前缀内（后缀必须纯文本；本轮不支持后缀再含新媒体的复用）。
+- `Stored` 增加 `media_key`；`stored_index/store_image/restore_stored/find_stored` 同时校验
+  token 前缀、media_key 和 media_prefix_complete；媒体请求结束在 `finish()` 里先以
+  `slot.anchor`/`slot.fed` 的 media_key 把 turn-closure 与 endpoint 镜像写入缓存，再清空
+  实时 slot；`request->reusable = identity.reusable`。恢复媒体前缀后调用新增的
+  `Executor::set_rope_delta(s, prompt.rope_delta)`，后缀纯文本 token 以 `position +
+  rope_delta` 走文本 1-D RoPE 与 MTP catch-up；>64K 媒体仍按阶段 6 关闭 MTP。
+- 磁盘 tier：媒体镜像用 `MediaFileHeader`（magic `NFNXIMG2`，多 8 字节 media_key，文件名
+  混入 media_key）；文本镜像保持旧 `FileHeader`（magic `NFNXIMG1`），因此已有 62 个、
+  7.75 GiB 磁盘缓存文件继续可扫描/读取；`restore_stored` 按 media_key 选择头部长度。
+- 无新增启动参数；上下文缓存默认开启（生产 `--disk-kv-path/--disk-kv-restore` 下跨重启生效）。
+
+验证（8092，候选二进制，同参数；请求日志 result 字段）：
+- 同图多轮（红圈大图）：
+  - turn1：prompt 920，hit 0，computed 920，TTFT 1.38s（prefill 0.82s + vision 0.33s），
+    wall 2.29s，内容 Red。
+  - turn2（同图+助手回复+文本追问）：prompt 983，**hit 916 / 93.2%**，computed 67，
+    path `private_turn_closure`，TTFT **0.44s**（prefill 0.43s，vision 0），wall **0.78s**，
+    内容 Yes。
+  - turn3：prompt 1008，**hit 979 / 97.1%**，computed 29，TTFT **0.24s**，wall **0.51s**，
+    内容 No。
+- 同 token 异图防误命中（蓝圈同尺寸图，prompt token 数相同）：blue_turn1 hit **0**，
+  path root，内容 **Blue**（未串用红圈状态）；blue_turn2 命中 blue 自己的状态 hit 916，
+  computed 31，TTFT 0.23s，wall 0.49s，内容 Yes。
+- 文本缓存回归：text_turn2 prompt 112，hit 23，computed 89，path `private_turn_closure`。
+- 同二进制 `--no-prefix-reuse` 基线（去掉 `--host-cache-mib`）：7 个请求的 content 与缓存版
+  完全一致；red_turn2 wall **1.30→0.78s**、TTFT **0.95→0.44s**（prefill 0.77→0.43s，
+  vision 0.17→0）；red_turn3 wall **1.20→0.51s**、TTFT **0.93→0.24s**；blue_turn1 仍
+  hit 0 / Blue；blue_turn2 wall **1.15→0.49s**、TTFT **0.91→0.23s**；text_turn2 hit 23
+  （wall 2.06→2.16s，decode 主导）。
+- 磁盘 tier：新目录下 6 个不同媒体前缀生成 11 个 `NFNXIMG2` 镜像（791 MiB）；重启进程后
+  同图 turn2 仍命中 **911/938** token（computed 27，path `private_turn_closure`，TTFT
+  0.88s、prefill 0.22s、wall 1.21s，内容 Yes），证明媒体镜像可跨重启恢复。
+- 覆盖范围与限制：适用于同图片/多图历史 + 纯文本追问；每轮附带新图片（新媒体在后缀）本轮
+  保持 miss（`media_prefix_complete` 拒绝，安全优先）；>64K 媒体镜像超过 host 预算或按
+  阶段 6 关闭 MTP，不改变现有行为。
+
+上线：源码合入并重编 `ninfer-serve.exe`；生产重启后验证 8082/8081/8080 全 200
+（含旧磁盘缓存扫描兼容）。无需新增参数。
+

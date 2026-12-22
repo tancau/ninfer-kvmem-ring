@@ -54,6 +54,8 @@ namespace {
 
 // Prompt chunks in one prefill step while other requests decode (see prefill_step).
 constexpr std::uint32_t kPeerSpanChunks = 2;
+// Media prompts above this length run without MTP drafting (executor's media prompt limit).
+constexpr std::size_t kMediaDraftMaxPrompt = 65536;
 
 using Clock = std::chrono::steady_clock;
 
@@ -67,6 +69,63 @@ std::uint64_t elapsed_ns(Clock::time_point from, Clock::time_point to) {
 
 double seconds(Clock::time_point from, Clock::time_point to) {
     return std::chrono::duration<double>(to - from).count();
+}
+
+// The media identity of a prompt prefix: zero when no Vision item starts before it, otherwise a
+// mix of every item's content digest, shape/span metadata and timestamps, in token order. States
+// cached for a media prompt are reused only by a prefix with the same media key.
+std::uint64_t mix64(std::uint64_t state, std::uint64_t value) noexcept {
+    state ^= value + 0x9e3779b97f4a7c15ULL + (state << 6U) + (state >> 2U);
+    state *= 0xbf58476d1ce4e5b9ULL;
+    return state ^ (state >> 31U);
+}
+
+std::uint64_t prefix_media_key(const models::qwen3_5::PreparedPromptData& prompt,
+                               std::size_t length) {
+    struct Range {
+        std::uint32_t begin;
+        std::uint64_t key;
+    };
+    std::vector<Range> ranges;
+    ranges.reserve(prompt.vision_items.size());
+    for (const auto& item : prompt.vision_items) {
+        if (item.token_spans.empty()) { continue; }
+        std::uint64_t key = 0x6e696e6665722d76ULL;
+        for (const std::uint8_t byte : item.content_digest) { key = mix64(key, byte); }
+        key = mix64(key, static_cast<std::uint64_t>(item.modality));
+        key = mix64(key, static_cast<std::uint32_t>(item.grid.temporal));
+        key = mix64(key, static_cast<std::uint32_t>(item.grid.height));
+        key = mix64(key, static_cast<std::uint32_t>(item.grid.width));
+        key = mix64(key, item.patch_count);
+        for (const double timestamp : item.timestamps) {
+            key = mix64(key, std::bit_cast<std::uint64_t>(timestamp));
+        }
+        for (const auto& span : item.token_spans) {
+            key = mix64(key, span.begin);
+            key = mix64(key, span.count);
+        }
+        ranges.push_back({static_cast<std::uint32_t>(item.token_spans.front().begin), key});
+    }
+    std::sort(ranges.begin(), ranges.end(),
+              [](const Range& left, const Range& right) { return left.begin < right.begin; });
+    constexpr std::uint64_t kVisionExtraSeed = 0x6e696e666572ULL;
+    std::uint64_t cumulative                 = 0;
+    for (const Range& range : ranges) {
+        if (range.begin >= length) { break; }
+        cumulative = mix64(cumulative == 0 ? kVisionExtraSeed : cumulative, range.key);
+    }
+    return cumulative;
+}
+
+// True when every media item of the prompt lies entirely before `length`: a cached prefix can be
+// resumed as text only when its suffix holds no image or video tokens.
+bool media_prefix_complete(const models::qwen3_5::PreparedPromptData& prompt, std::size_t length) {
+    for (const auto& item : prompt.vision_items) {
+        for (const auto& span : item.token_spans) {
+            if (span.begin + span.count > length) { return false; }
+        }
+    }
+    return true;
 }
 
 // Requests fail alone on their own errors; anything else may have left the device in an unknown
@@ -572,6 +631,7 @@ struct Qwen4ExpCore::Impl {
     struct Stored {
         std::vector<TokenId> tokens;
         models::qwen4_exp::SequenceImage header;
+        std::uint64_t media_key = 0; // prefix_media_key() of the cached prefix
         PrefixReusePath path = PrefixReusePath::PrivateEndpoint;
         std::vector<std::byte*> pages; // slices of host_chunks; empty while only on disk
         std::filesystem::path file;    // empty unless on disk
@@ -1008,13 +1068,32 @@ struct Qwen4ExpCore::Impl {
         std::uint64_t bytes          = 0;
     };
 
-    static std::string file_name(const std::vector<TokenId>& tokens) {
+    // Media prompt images carry their media key in a second header version; text images keep
+    // the first version so existing disk tiers remain readable.
+    struct MediaFileHeader {
+        char magic[8]                = {'N', 'F', 'N', 'X', 'I', 'M', 'G', '2'};
+        std::uint32_t position       = 0;
+        std::uint32_t mtp_follows    = 0;
+        std::uint32_t context_tokens = 0;
+        std::uint32_t prompt_tokens  = 0;
+        std::uint32_t path           = 0;
+        std::uint32_t reserved       = 0;
+        std::uint64_t media_key      = 0;
+        std::uint64_t bytes          = 0;
+    };
+
+    static std::string file_name(const std::vector<TokenId>& tokens, std::uint64_t media_key) {
         std::uint64_t hash = 1469598103934665603ULL; // FNV-1a over the token ids
         for (const TokenId token : tokens) {
             for (int i = 0; i < 4; ++i) {
                 hash ^= (std::uint32_t(token) >> (8 * i)) & 0xffU;
                 hash *= 1099511628211ULL;
             }
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (media_key == 0) { break; }
+            hash ^= (media_key >> (8 * i)) & 0xffU;
+            hash *= 1099511628211ULL;
         }
         char name[40];
         std::snprintf(name, sizeof(name), "%016llx-%u.img", static_cast<unsigned long long>(hash),
@@ -1028,26 +1107,48 @@ struct Qwen4ExpCore::Impl {
         for (const auto& entry : std::filesystem::directory_iterator(disk_dir)) {
             if (entry.path().extension() != ".img") { continue; }
             std::ifstream file(entry.path(), std::ios::binary);
-            FileHeader header;
-            if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) ||
-                std::memcmp(header.magic, FileHeader{}.magic, 8) != 0 ||
-                header.bytes != instance.executor->image_bytes(header.position)) {
+            char magic[8] = {};
+            if (!file.read(magic, 8)) { continue; }
+            file.seekg(0);
+            FileHeader text_header;
+            MediaFileHeader media_header;
+            bool is_media = false;
+            if (std::memcmp(magic, text_header.magic, 8) == 0) {
+                if (!file.read(reinterpret_cast<char*>(&text_header), sizeof(text_header))) {
+                    continue;
+                }
+            } else if (std::memcmp(magic, media_header.magic, 8) == 0) {
+                if (!file.read(reinterpret_cast<char*>(&media_header), sizeof(media_header))) {
+                    continue;
+                }
+                is_media = true;
+            } else {
                 continue;
             }
+            const std::uint32_t position = is_media ? media_header.position : text_header.position;
+            const std::uint64_t bytes    = is_media ? media_header.bytes : text_header.bytes;
+            if (bytes != instance.executor->image_bytes(position)) { continue; }
             Stored image;
-            image.header.position    = header.position;
-            image.header.mtp_follows = header.mtp_follows != 0;
-            image.header.context.previous.resize(header.context_tokens);
-            image.tokens.resize(header.prompt_tokens);
+            image.header.position    = position;
+            image.header.mtp_follows =
+                (is_media ? media_header.mtp_follows : text_header.mtp_follows) != 0;
+            const std::uint32_t context_tokens =
+                is_media ? media_header.context_tokens : text_header.context_tokens;
+            const std::uint32_t prompt_tokens =
+                is_media ? media_header.prompt_tokens : text_header.prompt_tokens;
+            image.header.context.previous.resize(context_tokens);
+            image.tokens.resize(prompt_tokens);
             if (!file.read(reinterpret_cast<char*>(image.header.context.previous.data()),
-                           std::streamsize(header.context_tokens) * 4) ||
+                           std::streamsize(context_tokens) * 4) ||
                 !file.read(reinterpret_cast<char*>(image.tokens.data()),
-                           std::streamsize(header.prompt_tokens) * 4)) {
+                           std::streamsize(prompt_tokens) * 4)) {
                 continue;
             }
-            image.path      = static_cast<PrefixReusePath>(header.path);
+            image.path = static_cast<PrefixReusePath>(
+                is_media ? media_header.path : text_header.path);
+            image.media_key = is_media ? media_header.media_key : 0;
             image.file      = entry.path();
-            image.bytes     = header.bytes;
+            image.bytes     = bytes;
             image.last_used = ++order;
             disk_used += entry.file_size();
             stored.push_back(std::move(image));
@@ -1057,13 +1158,17 @@ struct Qwen4ExpCore::Impl {
     // The stored prefix that serves the most of `prompt`: its index and length. A drafting
     // request takes only a state its MTP block followed.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t>
-    find_stored(const std::vector<TokenId>& prompt, bool drafting, bool whole = false) const {
+    find_stored(const std::vector<TokenId>& prompt, bool drafting, bool whole,
+                const models::qwen3_5::PreparedPromptData& prompt_data) const {
         std::pair<std::size_t, std::uint32_t> best{0, 0};
         for (std::size_t i = 0; i < stored.size(); ++i) {
             if (stored[i].pages.empty() && !disk_restore) { continue; }
             if (drafting && !stored[i].header.mtp_follows) { continue; }
             const std::uint32_t length = prefix_reuse(stored[i].tokens, prompt, whole);
-            if (length > best.second) { best = {i, length}; }
+            if (length <= best.second) { continue; }
+            if (!media_prefix_complete(prompt_data, length)) { continue; }
+            if (stored[i].media_key != prefix_media_key(prompt_data, length)) { continue; }
+            best = {i, length};
         }
         return best;
     }
@@ -1078,8 +1183,10 @@ struct Qwen4ExpCore::Impl {
     // recently used files; entries left with neither copy are dropped by the caller.
     void write_file(Stored& image) {
         if (disk_dir.empty() || !image.file.empty() || image.pages.empty()) { return; }
+        const bool media                = image.media_key != 0;
+        const std::uint64_t header_size = media ? sizeof(MediaFileHeader) : sizeof(FileHeader);
         const std::uint64_t size =
-            sizeof(FileHeader) + 4 * (image.header.context.previous.size() + image.tokens.size()) +
+            header_size + 4 * (image.header.context.previous.size() + image.tokens.size()) +
             image.bytes;
         if (size > disk_budget) { return; }
         while (disk_used + size > disk_budget) {
@@ -1097,22 +1204,37 @@ struct Qwen4ExpCore::Impl {
             std::filesystem::remove(oldest->file, ignored);
             oldest->file.clear();
         }
-        FileHeader header;
-        header.position       = image.header.position;
-        header.mtp_follows    = image.header.mtp_follows ? 1 : 0;
-        header.context_tokens = static_cast<std::uint32_t>(image.header.context.previous.size());
-        header.prompt_tokens  = static_cast<std::uint32_t>(image.tokens.size());
-        header.path           = static_cast<std::uint32_t>(image.path);
-        header.bytes          = image.bytes;
-        const auto path       = disk_dir / file_name(image.tokens);
-        const auto temporary  = std::filesystem::path(path).concat(".tmp");
+        const auto context_tokens =
+            static_cast<std::uint32_t>(image.header.context.previous.size());
+        const auto prompt_tokens = static_cast<std::uint32_t>(image.tokens.size());
+        const auto path          = disk_dir / file_name(image.tokens, image.media_key);
+        const auto temporary     = std::filesystem::path(path).concat(".tmp");
         {
             std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-            file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+            if (media) {
+                MediaFileHeader header;
+                header.position       = image.header.position;
+                header.mtp_follows    = image.header.mtp_follows ? 1 : 0;
+                header.context_tokens = context_tokens;
+                header.prompt_tokens  = prompt_tokens;
+                header.path           = static_cast<std::uint32_t>(image.path);
+                header.media_key      = image.media_key;
+                header.bytes          = image.bytes;
+                file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+            } else {
+                FileHeader header;
+                header.position       = image.header.position;
+                header.mtp_follows    = image.header.mtp_follows ? 1 : 0;
+                header.context_tokens = context_tokens;
+                header.prompt_tokens  = prompt_tokens;
+                header.path           = static_cast<std::uint32_t>(image.path);
+                header.bytes          = image.bytes;
+                file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+            }
             file.write(reinterpret_cast<const char*>(image.header.context.previous.data()),
-                       std::streamsize(header.context_tokens) * 4);
+                       std::streamsize(context_tokens) * 4);
             file.write(reinterpret_cast<const char*>(image.tokens.data()),
-                       std::streamsize(header.prompt_tokens) * 4);
+                       std::streamsize(prompt_tokens) * 4);
             for (std::uint64_t at = 0; at < image.bytes; at += kHostPageBytes) {
                 file.write(reinterpret_cast<const char*>(image.pages[at / kHostPageBytes]),
                            std::streamsize(std::min<std::uint64_t>(kHostPageBytes,
@@ -1184,9 +1306,9 @@ struct Qwen4ExpCore::Impl {
     }
 
     [[nodiscard]] std::optional<std::size_t>
-    stored_index(const std::vector<TokenId>& tokens) const {
+    stored_index(const std::vector<TokenId>& tokens, std::uint64_t media_key) const {
         for (std::size_t i = 0; i < stored.size(); ++i) {
-            if (stored[i].tokens == tokens) { return i; }
+            if (stored[i].media_key == media_key && stored[i].tokens == tokens) { return i; }
         }
         return std::nullopt;
     }
@@ -1194,9 +1316,10 @@ struct Qwen4ExpCore::Impl {
     // Keeps the state of sequence `s` up to `tokens` (its live state, or the snapshot `at`) in
     // the store, unless the store already holds that prefix or it is too short to be worth it.
     void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
-                     const models::qwen4_exp::SequenceSnapshot* at, PrefixReusePath path) {
+                     const models::qwen4_exp::SequenceSnapshot* at, PrefixReusePath path,
+                     std::uint64_t media_key = 0) {
         if (tokens.size() < kMinStoredTokens || host_budget == 0) { return; }
-        if (const auto known = stored_index(tokens)) {
+        if (const auto known = stored_index(tokens, media_key)) {
             stored[*known].last_used = ++use_clock;
             return;
         }
@@ -1206,9 +1329,10 @@ struct Qwen4ExpCore::Impl {
         const std::uint64_t bytes = executor.image_bytes(position);
         if (!make_host_room(page_rounded(bytes))) { return; }
         Stored image;
-        image.tokens = tokens;
-        image.path   = path;
-        image.bytes  = bytes;
+        image.tokens    = tokens;
+        image.media_key = media_key;
+        image.path      = path;
+        image.bytes     = bytes;
         image.pages  = take_pages(bytes);
         try {
             image.header = executor.save_image(s, at, image.pages, kHostPageBytes);
@@ -1225,33 +1349,41 @@ struct Qwen4ExpCore::Impl {
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
-    // closed at, and where it ended.
-    void retire(std::uint32_t s) {
+    // closed at, and where it ended. `media_prompt` gives the media key of those prefixes.
+    void retire(std::uint32_t s,
+                const models::qwen3_5::PreparedPromptData* media_prompt = nullptr) {
         Slot& slot          = slots[s];
+        const auto key_for  = [&](const std::vector<TokenId>& tokens) {
+            return media_prompt != nullptr ? prefix_media_key(*media_prompt, tokens.size()) : 0ULL;
+        };
         const bool anchored = !slot.anchor.empty() && slot.anchor.size() <= slot.fed.size() &&
                               std::equal(slot.anchor.begin(), slot.anchor.end(), slot.fed.begin());
         if (anchored) {
-            store_image(s, slot.anchor, &slot.snapshot, PrefixReusePath::PrivateTurnClosure);
+            store_image(s, slot.anchor, &slot.snapshot, PrefixReusePath::PrivateTurnClosure,
+                        key_for(slot.anchor));
         }
         if (slot.fed != slot.anchor && !slot.disposable) {
-            store_image(s, slot.fed, nullptr, PrefixReusePath::PrivateEndpoint);
+            store_image(s, slot.fed, nullptr, PrefixReusePath::PrivateEndpoint, key_for(slot.fed));
         }
     }
 
     // Loads the stored image of `tokens` into sequence `s`, reading it from the disk tier when it
     // is only there; false when the store no longer holds it.
-    bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens) {
-        auto index = stored_index(tokens);
+    bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
+                        std::uint64_t media_key) {
+        auto index = stored_index(tokens, media_key);
         if (!index) { return false; }
         if (stored[*index].pages.empty()) {
             if (!make_host_room(page_rounded(stored[*index].bytes)) ||
-                !(index = stored_index(tokens))) {
+                !(index = stored_index(tokens, media_key))) {
                 return false;
             }
             Stored& image = stored[*index];
             image.pages   = take_pages(image.bytes);
             std::ifstream in(image.file, std::ios::binary);
-            in.seekg(std::streamoff(sizeof(FileHeader) +
+            const std::uint64_t header_size =
+                image.media_key != 0 ? sizeof(MediaFileHeader) : sizeof(FileHeader);
+            in.seekg(std::streamoff(header_size +
                                     4 * (image.header.context.previous.size() + tokens.size())));
             for (std::uint64_t at = 0; in && at < image.bytes; at += kHostPageBytes) {
                 in.read(reinterpret_cast<char*>(image.pages[at / kHostPageBytes]),
@@ -1338,6 +1470,7 @@ struct Qwen4ExpCore::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
+        const auto& prompt_data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
         r.admitted = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from the
         // snapshot at the end of its last prompt when the prompt continues that, else from the
@@ -1345,8 +1478,10 @@ struct Qwen4ExpCore::Impl {
         std::uint32_t reused = 0;
         if (reuse_prefixes && r.reusable) {
             // A drafting request resumes only from a state its MTP block followed: a read's
-            // prompt passes skip the block (stop_drafting).
-            const bool drafting          = drafts_for(r);
+            // prompt passes skip the block (stop_drafting). Media prompts above the MTP limit do
+            // not draft, so they may resume states without MTP state.
+            const bool drafting = drafts_for(r) &&
+                                  (!r.media || prompt_n <= kMediaDraftMaxPrompt);
             const bool whole             = r.branches != nullptr;
             const std::uint32_t live     = drafting && !executor.can_draft(s)
                                                ? 0
@@ -1354,16 +1489,19 @@ struct Qwen4ExpCore::Impl {
             const std::uint32_t anchored = drafting && !slot.snapshot.mtp_follows
                                                ? 0
                                                : prefix_reuse(slot.anchor, r.prompt_tokens, whole);
-            const auto [image, from_store] = find_stored(r.prompt_tokens, drafting, whole);
+            const auto [image, from_store] =
+                find_stored(r.prompt_tokens, drafting, whole, prompt_data);
             if (from_store > std::max(live, anchored)) {
                 const std::vector<TokenId> tokens = stored[image].tokens;
+                const std::uint64_t media_key     = stored[image].media_key;
                 const PrefixReusePath path        = stored[image].path;
                 retire(s);
-                if (restore_stored(s, tokens)) {
+                if (restore_stored(s, tokens, media_key)) {
                     slot.fed = tokens;
                     slot.anchor.clear();
                     reused       = from_store;
                     r.reuse_path = path;
+                    instance.executor->set_rope_delta(r.slot, prompt_data.rope_delta);
                 }
             } else if (anchored > live) {
                 retire(s);
@@ -1388,6 +1526,9 @@ struct Qwen4ExpCore::Impl {
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
         skip_drafter(r);
+        if (r.media && prompt_n > kMediaDraftMaxPrompt && drafts_for(r)) {
+            instance.executor->stop_drafting(s);
+        }
         if (drafts_for(r)) {
             r.speculative.backend      = SpeculativeBackend::Mtp;
             r.speculative.enabled      = true;
@@ -1745,7 +1886,11 @@ struct Qwen4ExpCore::Impl {
         Slot& slot                   = slots.at(r.slot);
         slot.request                 = nullptr;
         if (r.media) {
-            // Its state depends on media its tokens do not identify.
+            // Keep its media-keyed states before clearing the live slot (media tokens alone do
+            // not identify the state).
+            if (reuse_prefixes && r.reusable) {
+                retire(r.slot, &models::qwen3_5::PreparedPromptAccess::view(r.prompt));
+            }
             slot.fed.clear();
             slot.anchor.clear();
         }
@@ -1769,20 +1914,28 @@ struct Qwen4ExpCore::Impl {
             finish_now(request, FinishReason::Cancelled);
             return;
         }
+        const auto& prompt_data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
         // A prompt admitted with nothing to resume may find a prefix another request stored while
         // it waited (the shared state of reads that arrived together): start there.
         if (reuse_prefixes && r.reusable && r.prefilled == 0) {
+            const bool drafting = drafts_for(r) &&
+                                  (!r.media || prompt_n <= kMediaDraftMaxPrompt);
             const auto [image, from_store] =
-                find_stored(r.prompt_tokens, drafts_for(r), r.branches != nullptr);
+                find_stored(r.prompt_tokens, drafting, r.branches != nullptr, prompt_data);
             if (from_store > 0) {
                 const std::vector<TokenId> tokens = stored[image].tokens;
+                const std::uint64_t media_key     = stored[image].media_key;
                 const PrefixReusePath path        = stored[image].path;
-                if (restore_stored(r.slot, tokens)) {
+                if (restore_stored(r.slot, tokens, media_key)) {
                     slot.fed = tokens;
                     slot.anchor.clear();
                     r.reuse_path = path;
                     r.reused = r.prefilled = from_store;
+                    instance.executor->set_rope_delta(r.slot, prompt_data.rope_delta);
                     skip_drafter(r);
+                    if (r.media && prompt_n > kMediaDraftMaxPrompt && drafts_for(r)) {
+                        instance.executor->stop_drafting(r.slot);
+                    }
                     std::lock_guard lock(stats_mutex);
                     stats.reused_prompt_tokens += from_store;
                 }
@@ -1823,7 +1976,8 @@ struct Qwen4ExpCore::Impl {
         r.prefilled += n;
         if (reuse_prefixes && r.reusable &&
             std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
-            store_image(r.slot, slot.fed, nullptr, PrefixReusePath::SharedStablePrefix);
+            store_image(r.slot, slot.fed, nullptr, PrefixReusePath::SharedStablePrefix,
+                        prefix_media_key(prompt_data, r.prefilled));
         }
         if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
             executor.snapshot(r.slot, slot.snapshot);
@@ -2868,8 +3022,8 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         if (request->media && !impl_->instance.executor->vision()) {
             throw std::invalid_argument("media need an Engine started with Vision");
         }
-        // A prompt's media are not part of its tokens, so a media prompt is never reused.
-        request->reusable = identity.reusable && !request->media;
+        // Media prompts are reusable too: their cached states carry the media content key.
+        request->reusable = identity.reusable;
         request->anchor_at   = prompt_n;
         if (identity.rewrite_checkpoint &&
             identity.rewrite_checkpoint->kind ==

@@ -218,6 +218,9 @@ public:
     // Makes the sequence hold the image's state; returns once the copies are done.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);
+    // Sets the sequence's post-prompt RoPE offset (nonzero for a media prompt), used when a state
+    // restored from a media prompt's cached prefix continues with text-only tokens.
+    void set_rope_delta(std::uint32_t sequence, std::int32_t delta);
     // Vision: encodes the media of the prompt the (just reset) sequence prefills next, whose image
     // and video tokens then take the items' merged embeddings in place of the token embedding.
     // `rope_positions` holds the prompt's three RoPE position axes, axis-major [3, tokens]; every
@@ -230,8 +233,8 @@ public:
 
     // MTP speculative decoding; every call needs an executor with drafts.
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
-    // Whether the sequence's MTP state follows its tokens, which a media prompt breaks until the
-    // sequence is reset; a sequence drafts only from a position past its first.
+    // Whether the sequence's MTP state follows its tokens; a sequence drafts only from a position
+    // past its first.
     [[nodiscard]] bool can_draft(std::uint32_t sequence) const;
     // The sequence's MTP state stops following its tokens until a reset or a restore of a state
     // that follows them: its passes skip the MTP block's catch-up, for a request that never drafts.
