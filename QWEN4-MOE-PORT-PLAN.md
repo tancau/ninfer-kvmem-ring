@@ -1151,3 +1151,43 @@ reasoning 哈希 6/6 完全一致）：
 上线：源码合入并重编 `ninfer-serve.exe`；生产以新二进制重启并验证
 8082/8081/8080 全 200。无需新增参数；阶段 7 的媒体 key、磁盘 tier 与旧缓存兼容不变。
 
+## 第三轮质量门补充：HumanEval-30（2026-12-22，通过）
+
+- 夹具重建：从官方 `openai/human-eval` 的 `data/HumanEval.jsonl.gz` 下载 164 题，按
+  `random.Random(42).sample(164, 30)` 排序生成 temp `bench_humaneval30.json`：
+  HumanEval/1,6,7,8,22,23,26,28,35,40,50,55,56,57,59,62,70,71,87,107,108,114,129,139,
+  143,151,152,155,161,163。
+- 8092 用生产同配置（rk4v4 + reserve 512 + MTP/ngram 等，不挂磁盘 KV）：0-shot，
+  prompt 要求仅输出单个 ```python 代码块，max_tokens 1024，temperature 0，
+  presence/frequency 0；提取最后一个代码块 + 官方 `test` 追加 `check(entry_point)` 在独立
+  子进程执行（15s 超时）。
+- 结果：**HumanEval 30/30 = 100.0%**，总耗时 156s（平均 5.2s/题），out 81-1024 tokens
+  （HumanEval/129 输出到 1024 上限但代码块完整并通过单测）。
+- 与历史 30 题随机子集 30/30 口径一致；补齐后生产配置三项质量门为 GSM8K 96/100、
+  MMLU 85/100、HumanEval-30 30/30。
+
+## 第三轮阶段 10：后缀新媒体只编码新增图片（2026-12-22，已上线）
+
+问题：阶段 9 在恢复前缀、后缀带新图片时，`set_media` 仍会编码 prompt 中的全部媒体项
+（历史旧图也重新过 Vision tower），vision 时间随历史图片数线性增长。
+
+改动（`qwen4_exp_core.cpp` 的 `prefill_step`）：
+- 构造 `MediaItem` 时检查 `data.vision_items[i].token_spans`：若某媒体项的全部 span
+  都结束于 `r.prefilled`（恢复前缀位置 L）以内，说明其媒体 KV/embedding 已在缓存状态中，
+  跳过编码；只把含后缀 token 的媒体项（新图或跨前缀图像）传给 `Executor::set_media`。
+- `set_media` 仍按传入的 items 子集从 vision column 0 编号并写入全 prompt 长度的
+  `media_columns`（绝对 token 位置）；因此 `stage_inputs` scatter 的 source 列与 MTP
+  catch-up 的 `vision_runs` 无需改动，也不会访问未编码旧图的列。
+- 过滤后无媒体项时只置 `media_staged=true`，不调用 Vision tower。
+
+验证（8092 同二进制配对 A/B，base=`f54741c5` 保存的 `ninfer-base-phase9.exe`）：
+- 旧图+新图 `red_then_blue`（prompt 1866，hit 916，computed 950）：vision **0.34→0.17s**
+  （-50%，编码媒体数 2→1），总 prompt_ms **1193→1006ms**（-15.7%，prefill 0.85→0.84
+  不变），TTFT **1.32→1.14s**，wall **2.01→1.82s**；输出均 `Blue`。
+- 不受影响路径：red_turn2_text hit916 vis 0；fresh blue_only hit0 vis 0.16/0.17；
+  sys_text vis0；sys_media_blue hit506 vis 0.16——候选与阶段 9 基线一致（fresh
+  red_turn1 的 vision 0.35/0.52 属桌面 GPU 窗口波动，路径未变）。
+
+上线：源码合入并重编 `ninfer-serve.exe`；生产以新二进制重启并验证
+8082/8081/8080 全 200。无需新增参数。
+

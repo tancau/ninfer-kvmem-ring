@@ -1953,20 +1953,32 @@ struct Qwen4ExpCore::Impl {
         }
         if (r.media && !r.media_staged) {
             // The tower's embeddings stay until another prompt's media replace them; prompts
-            // prefill one at a time, so this one is done first. A restored text prefix may have
-            // media only from the prompt's suffix on; set_media starts scattering there.
+            // prefill one at a time, so this one is done first. A restored prefix may already hold
+            // the media items whose tokens all lie before it: only items with tokens in the suffix
+            // are encoded, and set_media assigns them columns from zero in suffix order.
             const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             const auto& vision = *instance.model->vision_config();
             const auto control = models::qwen3_5::build_vision_control(
                 data, models::qwen3_5::plan_vision_control(data, vision), 0);
             std::vector<models::qwen4_exp::MediaItem> items;
             for (std::size_t i = 0; i < control.items.size(); ++i) {
+                const auto& spans = data.vision_items.at(i).token_spans;
+                bool in_prefix     = r.prefilled > 0 && !spans.empty();
+                for (const auto& span : spans) {
+                    if (span.begin + span.count > r.prefilled) {
+                        in_prefix = false;
+                        break;
+                    }
+                }
+                if (in_prefix) { continue; }
                 items.push_back({.patches = data.media_payloads.at(i)->span(),
                                  .control = &control.items[i]});
             }
-            const auto vision_start = Clock::now();
-            executor.set_media(r.slot, items, data.positions, data.rope_delta);
-            r.vision_seconds = seconds(vision_start, Clock::now());
+            if (!items.empty()) {
+                const auto vision_start = Clock::now();
+                executor.set_media(r.slot, items, data.positions, data.rope_delta);
+                r.vision_seconds = seconds(vision_start, Clock::now());
+            }
             r.media_staged = true;
         }
         const std::uint32_t n = prompt_step_tokens(r);
