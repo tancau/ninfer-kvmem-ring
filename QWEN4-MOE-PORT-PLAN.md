@@ -1522,3 +1522,34 @@ hyper bank 约 640 MiB，估计 decode +5–7%，但会压缩专家缓存），�
 
 上线：提交并在干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 /
 runtime 1.93 GiB、媒体缓存后缀 hit 916 与看板实时刷新。
+
+## 第三轮阶段 20：持久缓存 BF16 hyper 权重（2026-12-23，已上线）
+
+动机：阶段 18 的窄 Q8 直算 decode 提速 +11–28% 但改变舍入/累加顺序导致质量门未过；
+本阶段改为保持宽路径的精确 cuBLAS BF16 数学，只消除每次 decode/verify 调用的
+Q8→BF16 反量化（每层 2 次调用 ×40 层，每次解量化约 8 MiB 写回 + 2 个 kernel）。
+
+改动：
+- `HyperConnectionMatrix` 增加可选 `cached_bf16`；`hyper_connection_read/read_generic`
+  的 down/up operand 若存在缓存直接使用，否则仍走原解量化；inject 保持 Q8 路径不动。
+- 新增 `hyper_connection_cache_bf16(matrix, values, destination, stream)`，复用
+  `hc_dequantize_q8_kernel`（与每次调用相同的舍入）。
+- `HcPlan` 持久持有 `down_bf16`/`up_bf16`（84 个 bank：40 层 ×2 + final_mixer +
+  MTP 层 ×2 + MTP final_mixer），在 `allocate_ranks()` 后一次性反量化并同步。
+- 显存代价：每 bank 8 MiB，共约 **672 MiB**；auto expert cache 4596→**3924 MiB**
+  （−672），free 745→742 MiB，state 1094 / workspace 883 / KV runtime 1.93 GiB 不变。
+
+A/B（8092 nvfp4/host1536，base=70f89423 vs cand，同窗口）：
+- 固定 384-token 生成 content+reasoning SHA-256：两边均为 `7fbed3e1…`，**逐位相同**。
+- 计数 decode 93.9 → **99.4 tok/s（+5.9%）**
+- 固定 prompt decode 59.88 → **63.49 tok/s（+6.0%）**
+- prose 56.0 → **64.2 tok/s**（该轮 base 偏低；MTP 接受 46.6%→50.0%）
+- 16K needle decode 48.4 → **53.0 tok/s**（needle 命中）
+- copyedit 111.8 → **119.4 tok/s（+6.8%）**，rename/lines 校验通过
+- 结论：反量化缓存稳定带来约 **+6% decode**，由精确数学保证输出不变。
+
+质量门（8092 nvfp4 生产同配，单引擎）：GSM8K **98/100**（misses 12/87，与基线相同）、
+MMLU **89/100**（misses 与基线完全相同）、HumanEval-30 **30/30**（154s），质量不降。
+
+上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
+1.93 GiB、媒体缓存后缀命中 916 与看板实时刷新。

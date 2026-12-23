@@ -40,7 +40,15 @@ struct HyperConnectionMatrix {
     enum class Format { BF16, Q8_0 };
     const void* data = nullptr; // null: absent
     Format format    = Format::BF16;
+    // Optional pre-dequantized BF16 copy of a Q8_0 matrix (same rounding as the per-call path).
+    // When set, the read products use it instead of dequantizing `data` into workspace.
+    const void* cached_bf16 = nullptr;
 };
+
+// Fills `destination` (BF16, values * 2 bytes) from a Q8_0 matrix once, with the same rounding
+// the per-call path uses, for HyperConnectionMatrix::cached_bf16.
+void hyper_connection_cache_bf16(const HyperConnectionMatrix& matrix, std::int64_t values,
+                                 void* destination, cudaStream_t stream);
 
 struct HyperConnectionWeights {
     const Tensor* norm = nullptr;

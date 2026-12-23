@@ -213,8 +213,16 @@ qwen3_5::execution::VisionParameters vision_parameters_for(const Model& model,
 struct HcPlan {
     Tensor norm;
     ops::HyperConnectionMatrix down, up, inject;
+    // Optional persistent BF16 copies of Q8_0 down/up (filled once after streams exist), so the
+    // per-call products skip dequantizing the weights while keeping the exact BF16 GEMM inputs.
+    DeviceBuffer down_bf16, up_bf16;
 
-    [[nodiscard]] ops::HyperConnectionWeights weights() const { return {&norm, down, up, inject}; }
+    [[nodiscard]] ops::HyperConnectionWeights weights() const {
+        ops::HyperConnectionMatrix cached_down = down, cached_up = up;
+        if (down_bf16.p != nullptr) { cached_down.cached_bf16 = down_bf16.p; }
+        if (up_bf16.p != nullptr) { cached_up.cached_bf16 = up_bf16.p; }
+        return {&norm, cached_down, cached_up, inject};
+    }
 };
 
 // A hyper-connection matrix as stored: ggml Q8_0 blocks, or BF16 words.
@@ -858,6 +866,7 @@ struct Executor::Impl {
         }
         plan_segments();
         allocate_ranks();
+        cache_hyper_matrices();
         allocate_vision();
         allocate_sequences();
         allocate_staging();
@@ -951,6 +960,37 @@ struct Executor::Impl {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
         }
+    }
+
+    // One-time dequantization of Q8 hyper-connection down/up matrices into persistent BF16
+    // buffers: decode/verify calls then keep the exact same cuBLAS BF16 products without
+    // re-running the dequantization kernels and workspace writes every call.
+    void cache_hyper_matrices() {
+        if (ranks.empty() || ranks[0].stream == nullptr) { return; }
+        const std::int64_t values = std::int64_t(config.hc_count) * config.hidden_size *
+                                    config.hc_lowrank;
+        RankBinding bind(device, 0);
+        const auto cache = [&](HcPlan& hc) {
+            if (hc.down.format != ops::HyperConnectionMatrix::Format::Q8_0 ||
+                hc.up.format != ops::HyperConnectionMatrix::Format::Q8_0) {
+                return;
+            }
+            hc.down_bf16 = DeviceBuffer(std::size_t(values) * 2);
+            hc.up_bf16   = DeviceBuffer(std::size_t(values) * 2);
+            ops::hyper_connection_cache_bf16(hc.down, values, hc.down_bf16.p, ranks[0].stream);
+            ops::hyper_connection_cache_bf16(hc.up, values, hc.up_bf16.p, ranks[0].stream);
+        };
+        cache(final_mixer);
+        for (LayerPlan& layer : layers) {
+            cache(layer.attn_hc);
+            cache(layer.mlp_hc);
+        }
+        if (mtp) {
+            cache(mtp->layer.attn_hc);
+            cache(mtp->layer.mlp_hc);
+            cache(mtp->final_mixer);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(ranks[0].stream));
     }
 
     void plan_weights() {

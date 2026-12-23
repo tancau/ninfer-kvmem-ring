@@ -901,6 +901,9 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         // The tensor-core products take BF16 operands: Q8_0 matrices are rounded to BF16 first.
         const auto operand = [&](const HyperConnectionMatrix& matrix, std::int32_t n0,
                                  std::int32_t n1) -> const __nv_bfloat16* {
+            if (matrix.cached_bf16 != nullptr) {
+                return static_cast<const __nv_bfloat16*>(matrix.cached_bf16);
+            }
             if (!q8(matrix)) { return static_cast<const __nv_bfloat16*>(matrix.data); }
             auto* out = static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {n0, n1}).data);
             dequantize(matrix, std::int64_t(n0) * n1, out, stream);
@@ -1075,6 +1078,9 @@ void read_generic(const Tensor& stack, const Tensor* y, const Tensor* previous_i
                                                   : static_cast<float*>(scratch.data);
     const auto operand = [&](const HyperConnectionMatrix& matrix, std::int32_t n0,
                              std::int32_t n1) -> const __nv_bfloat16* {
+        if (matrix.cached_bf16 != nullptr) {
+            return static_cast<const __nv_bfloat16*>(matrix.cached_bf16);
+        }
         if (!q8(matrix)) { return static_cast<const __nv_bfloat16*>(matrix.data); }
         auto* out = static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {n0, n1}).data);
         dequantize(matrix, std::int64_t(n0) * n1, out, stream);
@@ -1217,6 +1223,15 @@ void hyper_connection_expand(const Tensor& x, const Tensor& streams, Tensor& sta
                              cudaStream_t stream) {
     if (stack.ne[0] == 2048) { return expand_generic<2048>(x, &streams, stack, stream); }
     expand(x, &streams, stack, stream);
+}
+
+void hyper_connection_cache_bf16(const HyperConnectionMatrix& matrix, std::int64_t values,
+                                 void* destination, cudaStream_t stream) {
+    if (!q8(matrix)) { throw std::invalid_argument("hyper_connection: cached BF16 needs Q8_0"); }
+    if (destination == nullptr || values <= 0 || values % (32 * kQ8Values) != 0) {
+        throw std::invalid_argument("hyper_connection: invalid cached BF16 destination");
+    }
+    dequantize(matrix, values, static_cast<__nv_bfloat16*>(destination), stream);
 }
 
 } // namespace ninfer::ops
