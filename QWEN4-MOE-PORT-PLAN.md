@@ -1629,3 +1629,24 @@ A/B（8092，nvfp4/chunk256/host1536，102,769-token 媒体 prompt，同构建�
 
 上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
 2.01 GiB、媒体缓存后缀命中 916 与看板实时刷新。
+
+## 第三轮阶段 23：模型 artifact 迁到本地 NVMe（2026-12-23，已上线配置）
+
+问题：冷启动约 86–100s，日志显示 `loading weights 3.55 GiB` 只用 42 MiB/s（I: RAID
+路径），是生产重启/维护窗口的主要耗时。
+
+改动（生产配置，不改代码）：
+- 将 `full.ninfer`（15.27 GiB）原样复制到 `C:\qwen4-artifacts\full.ninfer`（本地 NVMe，
+  与 ngram table 同盘；校验大小/时间戳一致）。
+- `Start-Qwen4-Prod.ps1` 的 `$Model` 优先用 C: 副本，文件缺失时回退 `$Root\qwen4-artifacts\
+  full.ninfer`；WebUI 的 `--model-path` 同步使用该路径。
+
+验证（8092 与生产同配）：
+- 启动到 `/health` 200：**19.2s**（C:）vs 原约 90–100s（I:）；`weights ready` 11.8s /
+  308 MiB/s（生产启动 10.6s / 342 MiB/s），全链 Start-Qwen4-Prod.bat 到三端口就绪
+  **22.3s**。
+- 102K 媒体预填 C: 模型 vs I: 模型：`prompt_ms` 71,211ms vs 71,209ms，prefill
+  1443.2 tok/s，ngram stall 0.0s、read_seconds 0.828s，输出尾部一致；同盘 ngram 预取与
+  专家读取未造成回归。
+- 生产恢复后 8082/8081/8080 全 200、capacity nvfp4 / runtime 2.01 GiB / workspace
+  960 MiB / expert cache 3801 MiB、媒体后缀命中 916 且 fresh 蓝圈答 `Blue`，看板实时刷新。
