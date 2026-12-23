@@ -1685,3 +1685,19 @@ A/B（8092/C: 模型，nvfp4/chunk256/host1536）：
 
 上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
 2.01 GiB、媒体缓存后缀命中 916 与看板实时刷新。
+
+## 第三轮阶段 25：`--device-profile calibrate` 复测（2026-12-23，否决）
+
+背景：生产启动日志显示 `C:\Users\Administrator\AppData\Local\ninfer\device-profiles.json`
+里的旧校准条目因 route catalog 变化被忽略，实际使用内置 78 routed keys（RTX 3060，2026-10-16）。
+本阶段在 8092 用独立 `--device-profile-path` 文件做一次当前 build 的校准并跑相同
+`test_mtp.py` + `test_lookup.py`（C: 模型、nvfp4、host1536）。
+
+结果：
+- 校准本身耗时约 **148s**（`calibrating routes` 13:35:09→13:37:37），得到 104 routed keys
+  叠加在内置档案上，启动总耗时 165.8s。
+- decode 明显回退：count 104→**102.7** tok/s、prose 63→**57.2**（MTP 接受 413/809→428/865）、
+  16K needle 52→**42.9**（MTP 15/15→14/15）、copyedit 116→**108.2**（MTP 34/45→26/30）；
+  prefill 未从校准获益，且校准额外耗时 2.5 分钟。
+- 结论：当前负载下内置路由档案优于重校准结果，且校准多耗 2.5 分钟启动；**保持内置档案，
+  不更新生产 device-profiles.json**，不修改生产参数。生产已恢复（8082/8081/8080 全 200）。
