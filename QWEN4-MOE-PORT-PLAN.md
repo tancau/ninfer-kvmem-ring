@@ -1870,9 +1870,29 @@ dflash2 对象校验通过）；dflash2 组件使用 Q8_0 投影 + BF16 norms/co
   `SlidingWindowMask::Causal` 与 16q/2kv 注册（保留本 fork 的 `min_positions`、量化环
   shadow 路径）；`kv_cache_append_prefix` 支持 2/4/8 KV heads；`hyper_connection_stream_mean`
   泛化到 2048/2560；`candidate_selector_path` BF16 Tensor 重载支持 `confidence`。
-- 长上下文沿用阶段 31 的 `kDraftMaxPrompt=65536` 对 MTP/DFlash2 一律关闭草稿；实测
-  DFlash2 在 102K 开启草稿（TEXT）prefill +1.2%、decode 37.5→**27.9 tok/s**（仅接受 15/40），
-  已否决长上下文开启。
+- 长上下文沿用阶段 31 的 `kDraftMaxPrompt=65536` 对 MTP/DFlash2 一律关闭草稿。
+  首次用 26-token 短回答测试时，临时放开 >64K 草稿得到 decode 27.9 tok/s，看似大幅下降；
+  复测发现该样本只有 10 个投机轮、每轮约 89.7ms（含 DFlash2 CUDA Graph 惰性捕获/首轮开销），
+  且基线也只有 25 个 decode step，不能代表稳态。
+- 长上下文稳态复测（101,906-token prompt，要求约 350 词解释，`max_tokens=512`；
+  同一 `full-dflash2.ninfer` + `expert-profile-dflash2.bin`，只在临时二进制放开 >64K 草稿）：
+  - 基线（草稿关闭，clean 5101bb10f，两次）：decode **51.18 / 48.59 tok/s**，
+    prefill 67.75 / 69.36s。
+  - DFlash2 4 drafts / floor0.7 / lookup8：decode **58.25 tok/s**（+13.8% 对首次基线，
+    +19.9% 对第二次基线），198 rounds，accepted 286/792（36.1%），accepted_per_position
+    `[144,75,43,24]`，ngram 16/24，output 512；prefill **74.13s**。
+  - DFlash2 2 drafts / floor0.7 / lookup8：decode **56.74 tok/s**，261/446，223 rounds；
+    prefill 70.99s。
+  - DFlash2 1 draft：decode **57.54 tok/s**，211/273，273 rounds；prefill 74.97s。
+  - 结论：长上下文稳态 decode **没有下降，反而提升约 14%–20%**；此前短回答“下降”是
+    小样本 + 惰性图捕获/首轮开销造成的假象。
+  - 仍存在的代价：>64K 开启 DFlash2 时 forward_span 每个 4096-token span 都重复采集
+    5 tap × 最后 2048 列的 attention_read，prefill 实测增加约 **3–6s**（且与热/噪声叠加）；
+    该采集在最终 span 之外会被后续 span 覆盖，可改为从下一层已有 attn_hc read 复用/只保留
+    最终窗口。另 greedy 轨迹会因 verify 宽度不同而偏离纯单步 decode，若将来正式启用
+    >64K DFlash2 需先优化采集并重跑质量门/长上下文答案验证。
+  - 因此当前提交仍保留 >64K 关闭草稿（生产默认 MTP 不变）；以上长上下文提升数据只作为
+    后续可选优化依据，尚未改变生产参数。
 
 A/B（8092，nvfp4、host1536、chunk256、并发 1；C: `full-dflash2.ninfer` + 对应 profile）：
 - 4 drafts + `--draft-min-p 0.7` + `--lookup-ngram 8`：count 稳态 **109.5 tok/s**
