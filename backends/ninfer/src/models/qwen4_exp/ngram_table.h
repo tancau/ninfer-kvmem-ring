@@ -128,6 +128,9 @@ private:
     // The batch in flight: the rows the files serve (index into the batch), and its start.
     std::vector<std::uint32_t> misses_;
     std::vector<std::uint32_t> admissions_;
+    // Repeated row ids in the batch (destination index, first-occurrence index); the first
+    // occurrence is read once and copied to the rest when the batch completes.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> duplicates_;
     std::span<const std::uint64_t> batch_ids_;
     std::span<std::uint8_t> batch_out_;
     std::chrono::steady_clock::time_point batch_start_;

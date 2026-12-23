@@ -479,17 +479,18 @@ private:
 // Keep one bounded speculative batch separately from
 // demand reads; only a completely successful batch may supply bytes to a later request. The
 // owner never waits for speculative work in prefetch() or submit(). Failed hints are discarded:
-// a demand read still reports the underlying failure through its ordinary path.
+// a demand read still reports the underlying failure through its ordinary path. A prefetch may
+// cover a whole prompt span (thousands of tokens, tens of thousands of rows), not just the
+// read-depth rows: the queue still bounds concurrent reads, while the payload holds the rows
+// they fill.
 class NgramTableReader::Lookahead {
 public:
     explicit Lookahead(NgramTableReader& owner)
-        : owner_(owner), payload_(std::size_t(owner.options_.depth) * owner.layout_.row_bytes),
-          pool_(1) {
+        : owner_(owner), pool_(1) {
         std::vector<std::filesystem::path> paths;
         for (const auto& segment : owner.layout_.segments) { paths.push_back(segment.path); }
         queue_ = FileReadQueue::open(paths, owner.options_.io == NgramIo::Direct,
                                     owner.options_.depth);
-        ids_.reserve(owner.options_.depth);
     }
 
     ~Lookahead() {
@@ -504,10 +505,16 @@ public:
     void submit(std::span<const std::uint64_t> rows) {
         if (rows.empty() || (active_ && !complete_.load(std::memory_order_acquire))) { return; }
         if (active_) { pool_.finish(); }
-        const auto count = std::min<std::size_t>(rows.size(), owner_.options_.depth);
-        ids_.assign(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(count));
-        reads_.clear();
         const auto rb = owner_.layout_.row_bytes;
+        // Cover a prompt span's prefetched rows (for example 4096 tokens x 16 heads) while
+        // keeping the staging bounded; the per-row read queue depth is unchanged.
+        constexpr std::uint64_t kMaxLookaheadBytes = 16ULL << 20;
+        const auto limit = static_cast<std::size_t>(
+            std::max<std::uint64_t>(1, kMaxLookaheadBytes / rb));
+        const auto count = std::min<std::size_t>(rows.size(), limit);
+        ids_.assign(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(count));
+        payload_.resize(count * rb);
+        reads_.clear();
         if (queue_) {
             for (std::size_t i = 0; i < count; ++i) {
                 std::uint64_t offset = ids_[i] * rb;
@@ -828,8 +835,39 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
     batch_start_ = std::chrono::steady_clock::now();
     misses_.clear();
     admissions_.clear();
+    duplicates_.clear();
     std::uint64_t hits = 0;
+    // A 3-gram row depends only on its token and the two before it, so repeated text (or
+    // repeated tokens in a prompt span) addresses the same rows many times. On the tabular disk
+    // path (no row cache), read each distinct row once per batch and scatter it to the other
+    // occurrences once the batch completes. Resident/cache paths keep their own accounting.
+    const bool dedup = options_.residency == NgramResidency::Disk && cache_ == nullptr;
+    if (dedup && row_ids.size() > 1) {
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> order(row_ids.size());
+        for (std::size_t i = 0; i < row_ids.size(); ++i) {
+            order[i] = {row_ids[i], static_cast<std::uint32_t>(i)};
+        }
+        std::sort(order.begin(), order.end());
+        std::size_t a = 0;
+        while (a < order.size()) {
+            std::size_t b = a + 1;
+            while (b < order.size() && order[b].first == order[a].first) { ++b; }
+            if (b - a > 1) {
+                const std::uint32_t source = order[a].second;
+                for (std::size_t k = a + 1; k < b; ++k) {
+                    duplicates_.emplace_back(order[k].second, source);
+                }
+            }
+            a = b;
+        }
+    }
+    std::vector<std::uint8_t> repeated;
+    if (!duplicates_.empty()) {
+        repeated.assign(row_ids.size(), 0);
+        for (const auto& duplicate : duplicates_) { repeated[duplicate.first] = 1; }
+    }
     for (std::size_t i = 0; i < row_ids.size(); ++i) {
+        if (!repeated.empty() && repeated[i]) { continue; }
         if (cache_ && cache_->copy(row_ids[i], out.data() + i * rb)) {
             ++hits;
             continue;
@@ -927,6 +965,13 @@ void NgramTableReader::wait() {
             cache_->insert(batch_ids_[i], batch_out_.data() + i * layout_.row_bytes);
         }
         resident_rows_.store(cache_->size(), std::memory_order_relaxed);
+    }
+    if (!failure && !duplicates_.empty()) {
+        const std::size_t rb = layout_.row_bytes;
+        for (const auto& [dst, src] : duplicates_) {
+            std::memcpy(batch_out_.data() + std::size_t(dst) * rb,
+                        batch_out_.data() + std::size_t(src) * rb, rb);
+        }
     }
     const auto nanoseconds =
         static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(

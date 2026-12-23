@@ -1585,3 +1585,47 @@ MMLU **89/100**（11 道错题与基线逐题相同）、HumanEval-30 **30/30**�
 
 上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
 2.01 GiB、媒体缓存后缀命中 916 与看板实时刷新。
+
+## 第三轮阶段 22：n-gram 行读取批内去重与整 span 预取（2026-12-23，已上线）
+
+动机：阶段 21 后 102K 媒体预填约 77s。请求日志的 n-gram 统计显示，一次 102,769-token
+prompt 读取 **1,644,416 行**，读取耗时 **7.55s**，其中 PLE 层等待了 **5.86s**（26 个 span
+各暴露一次）；PLE 等待已成为预填中最大的单项停顿。
+
+根因（`ngram_table.cpp`）：
+1. 同一批次的 row id 未去重。3-gram 行只由当前 token 及前两个 token 决定，重复文本（如
+   长文档/重复段落）会反复读取同一行。
+2. Windows buffered 路径的 `Lookahead` 只保留 `options_.depth`（默认 64）行；而核心的
+   `hint_next` 传入的是下一整个 prompt span（4096 tokens × 16 heads = 65,536 行），
+   因此每 span 只有 64/65,536 行被提前读取，其余全部在 PLE 处暴露等待。
+
+改动：
+- `NgramTableReader::submit` 在 Disk 且无 row cache 的路径上对批内重复 row id 去重：按
+  `(row_id, index)` 排序，只读取每行第一次出现的位置，`wait()` 完成后把该行复制到其余
+  重复位置；Ram/RamHot/RowCache 路径保持原有行为与统计。字节完全相同，不改变任何数值。
+- `Lookahead` 的预取批不再截断到 `io_depth` 行，而是最多容纳 16 MiB 唯一行（本模型约
+  12 万行，覆盖 4096×16=65,536 行）；读队列并发深度仍为 `--ngram-io-depth`。
+- 额外测试 `--ngram-io-depth 256`：与整 span 预取组合后 70.81s vs 71.21s（差 0.4s，
+  接近噪声），不改为生产默认，保持 64。
+
+A/B（8092，nvfp4/chunk256/host1536，102,769-token 媒体 prompt，同构建口径）：
+
+| 版本 | prompt_ms | prefill pps | TTFT | ngram read_seconds | PLE stall_seconds |
+|---|---:|---:|---:|---:|---:|
+| 基线阶段 21 `3c4ef608` | 76,901 | 1336.4 | 77.12s | 7.546 | 5.863 |
+| + 批内去重 | 75,374 | 1363.5 | 75.61s | 4.941 | 3.352 |
+| + 整 span 预取（阶段 22） | **71,209** | **1443.2** | **71.44s** | **0.844** | **0.0** |
+
+- 相对基线：prompt_ms **−5.69s（−7.4%）**，prefill TPS **+8.0%**，TTFT **−5.68s**；
+  PLE 等待完全隐藏（整 span 预取后需求批次全部由 lookahead 命中，读取仅贡献 host 复制）。
+- 输出与 decode 校验（base=阶段 21 vs cand）：固定 1,524-token prompt 输出 SHA-256 完全相同
+  （`077fe0b9…`）；102K 媒体输出尾部一致（`The user asks two questions: 1`）；`test_mtp`
+  计数 104.0→104.0、散文 62.9→63.0、16K needle 52.0→52.0（命中）、copyedit 116.4→116.3
+  tok/s，MTP 接受计数逐项相同；VRAM/workspace/expert cache 不变（workspace 960 MiB、
+  runtime 2.01 GiB）。
+
+质量门（8092 nvfp4 生产同配，单引擎）：GSM8K **98/100**、MMLU **89/100**、HumanEval-30
+**30/30**，错题与阶段 21 逐题相同，质量不降。
+
+上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
+2.01 GiB、媒体缓存后缀命中 916 与看板实时刷新。
