@@ -1915,3 +1915,39 @@ A/B（8092，nvfp4、host1536、chunk256、并发 1；C: `full-dflash2.ninfer` +
 `expert-profile-dflash2.bin`）；生产默认仍使用阶段 31 的 `--spec mtp` 与原名 `full.ninfer`
 （长上下文/TTFT/缓存兼容优先），未切换生产启动参数。提交并干净重编后恢复生产，验证
 8082/8081/8080 全 200、capacity nvfp4 / runtime 2.01 GiB、看板与媒体后缀链路正常。
+
+## 第四轮阶段 33：长上下文 DFlash2 去重复特征采集 + 图预热 + 长上下文 decode（2026-12-23，opt-in 启用）
+
+阶段 32 的长上下文 DFlash2 复测发现两个可修复问题：
+1. `forward_span` 每个 4096-token span 都通过 `capture_tap` 重新做 5 个 tap 的
+   `hyper_connection_read`，但 ring 最终只需要最后窗口，且每层 `attn_hc` read 已经算出
+   下一层视角的 `attention_read` 特征。改为在 `forward_span` 的第 i 层 hyper tile 中，
+   把第 i-1 层 tap 对应的列直接从 `mixed_tile` 2D-DMA 到 `features`（仅
+   `!tap_reads` 或最后层 tap 保留原重算路径）；prefill 特征扫描开销从 +3–6s 降到噪声内。
+2. DFlash2 的 proposal/verify/context CUDA Graph 首次请求才惰性捕获，导致 26-token 短
+   回答测出 27.9 tok/s。`warm_up` 对 DFlash2 跑两轮 draft/verify/commit，并在第二轮后对
+   `count=1..verify_width` 的 context call 各跑两遍，预捕获 proposal、verify、各 run 长度
+   context 图；短回答 overhead 消失。
+
+同时把 `draft_cutoff` 改为仅对 MTP 在 `>65536` 时关闭草稿：显式 `--spec dflash2` 在
+长上下文（含媒体长 prompt）继续草稿；`set_media` 对 DFlash2 不再按 64K 关闭
+`drafter_follows`；MTP 行为与阶段 31 完全一致。生产默认仍是 MTP + 原 `full.ninfer`。
+
+实测（8092，C:`full-dflash2.ninfer` + `expert-profile-dflash2.bin`，nvfp4/host1536/chunk256）：
+- TEXT 101,906-token prompt，512-token 生成：
+  - 无草稿基线（clean 5101bb10f，两次）：decode **51.18 / 48.59 tok/s**，prefill
+    67.75 / 69.36s。
+  - DFlash2 4 drafts/floor0.7/lookup8：decode **60.55 tok/s**（+18.3% / +24.6%），
+    prefill **67.48s**（基线内），199 rounds，accepted 285/796（36.1%），ngram 16/24。
+  - 证明阶段 32 的“长上下文 decode 下降”是小样本假象；稳态 decode 为明显加速。
+- TEXT 101,870-token 短回答 26 tokens：prefill **67.36s / 1512 tok/s**，decode
+  **41.6 tok/s**（优化前 27.9），marker `BLUE-FALCON-7391` 正确。
+- MEDIA 102,775-token 归档 + 红圈：答案 `BLUE-FALCON-7391, red.` 正确，decode 50.1 tok/s，
+  prefill 70.25s，DFlash2 在媒体长上下文正常出草稿（accepted 31/56）。
+- 最终质量门（与阶段 32 同配置）：GSM8K **98/100**（misses 12/87）、MMLU **89/100**
+  （同 11 道错题）、HumanEval-30 **30/30**，质量门逐题不降。
+
+结论：DFlash2 仍为 opt-in（`--spec dflash2` + `full-dflash2.ninfer` +
+`expert-profile-dflash2.bin`），现已支持 >64K 文本/媒体长上下文并取得约 +18%~25% 的
+稳态长上下文 decode 提升；生产默认继续 MTP。提交并干净重编后恢复生产，验证
+8082/8081/8080 全 200、capacity nvfp4 / runtime 2.01 GiB。

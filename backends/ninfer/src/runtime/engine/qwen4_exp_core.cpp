@@ -55,8 +55,10 @@ namespace {
 
 // Prompt chunks in one prefill step while other requests decode (see prefill_step).
 constexpr std::uint32_t kPeerSpanChunks = 2;
-// Prompts above this length run without MTP drafting: at long context each draft pass costs more
-// than the accepted tokens save, in prompt catch-up as well as decode. DFlash2 shares the cutoff.
+// Prompts above this length run without MTP drafting: at long context each MTP draft pass costs
+// more than the accepted tokens save, in prompt catch-up as well as decode. An explicitly
+// selected DFlash2 drafter stays enabled past this cutoff (cheap sliding-window drafter, reused
+// attention-read feature capture, and warm-up-captured graphs).
 constexpr std::size_t kDraftMaxPrompt = 65536;
 
 using Clock = std::chrono::steady_clock;
@@ -1513,12 +1515,12 @@ struct Qwen4ExpCore::Impl {
         return drafts > 0 && r.options.execution.speculative_drafting;
     }
 
-    // Prompts past kDraftMaxPrompt run without drafting: at long context each draft pass
-    // (MTP or DFlash2) costs more than its accepted tokens save. The DFlash2 verify at 102K
-    // measured 27.9 tok/s against 37.5 without drafts, and its feature capture added ~1.2% to
-    // prefill; MTP was rejected at the same cutoff in stage 31.
+    // Prompts past kDraftMaxPrompt run without MTP drafting: at long context each MTP draft
+    // pass costs more than its accepted tokens save (stage 31). Explicitly selected DFlash2
+    // stays enabled: at 101,906 tokens it measured 60.5 tok/s decode against 48.6-51.2 tok/s
+    // without drafts, with the span feature capture reused from the next layer attn_hc read.
     [[nodiscard]] bool draft_cutoff(std::size_t prompt_n) const noexcept {
-        return prompt_n > kDraftMaxPrompt;
+        return prompt_n > kDraftMaxPrompt && !instance.executor->options().dflash2;
     }
 
     // A request that does not draft runs its prompt without the MTP block, whose catch-up over

@@ -1563,12 +1563,15 @@ struct Executor::Impl {
         sequence.rope_delta    = rope_delta;
         // Single-device prompts up to 64K tokens follow in the MTP block: its cells take the
         // prompt's shifted vision embeddings and three-axis RoPE positions, and later cells add
-        // rope_delta. Longer media prompts keep drafting off, as long-context attention makes the
-        // per-chunk catch-up and draft steps cost more than they save, and a split model keeps
-        // drafting off as the Vision embeddings live on rank zero. Requests that stopped drafting
-        // keep drafter_follows false.
+        // rope_delta. Longer media prompts keep MTP drafting off, as long-context attention makes
+        // the per-chunk catch-up and draft steps cost more than they save, and a split model
+        // keeps drafting off as the Vision embeddings live on rank zero. Requests that stopped
+        // drafting keep drafter_follows false. DFlash2's ring takes the media positions'
+        // features as any others and stays enabled (only when explicitly selected).
         static constexpr std::size_t kMediaMtpMaxPrompt = 65536;
-        if (device.size() != 1 || tokens > kMediaMtpMaxPrompt) { sequence.drafter_follows = false; }
+        if (device.size() != 1 || (!dflash2 && tokens > kMediaMtpMaxPrompt)) {
+            sequence.drafter_follows = false;
+        }
         sequence.mtp_pending_axes = false;
         sequence.mtp_pending_rope = {};
         CUDA_CHECK(cudaStreamSynchronize(ranks[0].stream));
@@ -3740,6 +3743,27 @@ struct Executor::Impl {
                     if (profile) {
                         CUDA_CHECK(cudaEventRecord(part_ev(i, 2 + hyper_tile * 4 + 1), st));
                     }
+                    // A DFlash2 attention_read tap i-1 is exactly this layer i attn_hc read:
+                    // copy the tapped columns from mixed_tile instead of recomputing the same
+                    // hyper-connection read at layer i-1.
+                    if (dflash2 && tap_reads && i > 0 && tap_of[i - 1] >= 0) {
+                        const std::size_t tap  = std::size_t(tap_of[i - 1]);
+                        const std::size_t rows = std::size_t(dflash2->taps()) * config.hidden_size;
+                        for (std::size_t k = k0; k < k1; ++k) {
+                            const Capture& cap = span_capture[k];
+                            if (cap.count == 0) { continue; }
+                            const auto* src = static_cast<const std::byte*>(mixed_tile.data) +
+                                              (std::size_t(k - k0) * c + cap.first) *
+                                                  std::size_t(h) * 2;
+                            auto* dst = static_cast<std::byte*>(features.p) +
+                                        std::size_t(cap.column) * rows * 2 +
+                                        tap * std::size_t(h) * 2;
+                            CUDA_CHECK(cudaMemcpy2DAsync(dst, std::int64_t(rows * 2), src,
+                                                         std::size_t(h) * 2, std::size_t(h) * 2,
+                                                         std::size_t(cap.count),
+                                                         cudaMemcpyDeviceToDevice, st));
+                        }
+                    }
                     for (std::size_t k = k0; k < k1; ++k) {
                         const std::int32_t t = count_of(k);
                         const Part part{.sequence = &sequence, .column = 0, .count = t};
@@ -3819,8 +3843,9 @@ struct Executor::Impl {
                     }
                     k = last;
                 }
-                // Every chunk's stack has completed the layer: its DFlash2 features.
-                if (dflash2 && tap_of[i] >= 0) {
+                // Every chunk's stack has completed the layer: its DFlash2 features when the
+                // next layer's read cannot supply them (stream_mean, or a tap on the last layer).
+                if (dflash2 && (!tap_reads || i + 1 == layers.size()) && tap_of[i] >= 0) {
                     for (std::size_t k = 0; k < chunks; ++k) {
                         if (span_capture[k].count == 0) { continue; }
                         capture = span_capture[k];
@@ -4214,12 +4239,32 @@ struct Executor::Impl {
             sequences.front().position + verify_width <= options.max_context) {
             std::vector<std::int32_t> drafts(options.draft_tokens);
             std::vector<std::uint32_t> extents(1);
-            draft(std::span(&sequence, 1), std::span(tokens).first(1), drafts, extents);
-            std::vector<std::int32_t> round{kToken};
-            round.insert(round.end(), drafts.begin(), drafts.end());
-            verify(std::span(&sequence, 1), round);
-            const std::uint32_t kept = 1;
-            commit(std::span(&sequence, 1), std::span(&kept, 1));
+            const auto warm_round = [&] {
+                draft(std::span(&sequence, 1), std::span(tokens).first(1), drafts, extents);
+                std::vector<std::int32_t> round{kToken};
+                round.insert(round.end(), drafts.begin(), drafts.end());
+                verify(std::span(&sequence, 1), round);
+                const std::uint32_t kept = 1;
+                commit(std::span(&sequence, 1), std::span(&kept, 1));
+            };
+            warm_round();
+            // A second round captures the proposal and verification graphs; the context calls
+            // for every run length capture theirs in two passes from the verification
+            // features, so a real request never pays lazy graph capture after its prompt.
+            const auto fits = [&](std::uint32_t count) {
+                return sequences.at(sequence).position + count <= options.max_context;
+            };
+            if (options.cuda_graphs && can_draft(sequence) && fits(verify_width + 1)) {
+                warm_round();
+                SequenceState& state = sequences.at(sequence);
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (std::uint32_t count = 1; count <= verify_width; ++count) {
+                        if (!fits(count)) { break; }
+                        const ContextRun run{&state, 0, std::int32_t(count), state.position};
+                        dflash2_context(std::span(&run, 1), nullptr, 0);
+                    }
+                }
+            }
         }
         reset(0);
         for (auto& rank : ranks) {
