@@ -735,7 +735,10 @@ struct Executor::Impl {
     // Layer-major prompt spans (forward_span): the chunks' stacks, staged positions and n-gram
     // rows while every chunk of a span passes a layer before any passes the next. span_tokens is 0
     // when spans are off.
-    static constexpr std::uint32_t kSpanChunks = 8;
+    static constexpr std::uint32_t kSpanChunks = 16;
+    // Expert groups stay at kGroupTokens (or this many chunks): a longer span reuses a layer's
+    // pool copy over several groups without enlarging the wide-call workspace.
+    static constexpr std::uint32_t kMaxGroupChunks = 8;
     // Tokens one batched hyper-connection read/write covers inside a span (at least one chunk).
     static constexpr std::uint32_t kHyperTileTokens = 1024;
     std::uint32_t span_tokens = 0;
@@ -3139,7 +3142,8 @@ struct Executor::Impl {
     // The chunks one expert call of a span's expert phase takes: as many as kGroupTokens holds.
     [[nodiscard]] std::uint32_t planned_group_chunks() const {
         if (planned_span_tokens() == 0) { return 1; }
-        return std::clamp<std::uint32_t>(kGroupTokens / options.prefill_chunk, 1, kSpanChunks);
+        return std::clamp<std::uint32_t>(kGroupTokens / options.prefill_chunk, 1,
+                                         std::min(kSpanChunks, kMaxGroupChunks));
     }
 
     void allocate_span() {

@@ -1553,3 +1553,35 @@ MMLU **89/100**（misses 与基线完全相同）、HumanEval-30 **30/30**（154
 
 上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
 1.93 GiB、媒体缓存后缀命中 916 与看板实时刷新。
+
+## 第三轮阶段 21：预填 span 4096 / 专家组保持 2048（2026-12-23，已上线）
+
+动机：阶段 20 后 102K 媒体预填 profile 仍为 78.0s（51 spans × 2048 tokens）。阶段 15 已证明
+`--prefill-chunk 512` 换 4096 专家组会多占 560 MiB workspace；本阶段只把 `kSpanChunks` 8→16
+（span 2048→4096），同时用 `kMaxGroupChunks=8` 把专家组固定回 2048 tokens，避免宽 MoE 的
+workspace 膨胀。
+
+改动（`executor.cpp`，仅调度粒度）：
+- `kSpanChunks = 16`，`kMaxGroupChunks = 8`；`planned_group_chunks()` 取
+  `min(kSpanChunks, kMaxGroupChunks)`。每层 attention 阶段覆盖 4096 tokens，下一层专家的预取
+  有约两倍时间完全隐藏在 GPU 计算后，同时专家组分片仍为 2048 tokens。
+- 显存代价：span_stack/span_mixed/span_inject/span_rows 加倍，workspace **883→960 MiB**
+  （+77 MiB），KV runtime 1.93→**2.01 GiB**，auto expert cache 约 −77 MiB；state 1094 MiB、
+  free ~760 MiB 不变。
+
+102K 媒体 prompt profile（8092 同配 nvfp4/host1536，基线=阶段 20）：
+- `prompt_ms` 78,494→**77,300ms（−1.5%）**，prefill pps 1309→**1330 tok/s**；
+  TTFT 78.90→**77.63s**，wall 80.47→**77.88s**。
+- spans 51→26，总 span 时长 78.03→**76.84s**（att 56.29→55.37，moe 21.54→21.31，
+  gdn 24.82→24.08，qsa 31.47→31.29；属预取隐藏与调度开销的合并改善）。
+- 6,639-token 长文本 A/B：输出 SHA-256 两边完全相同（`b651404a…`），首轮 prompt_ms
+  4914→4848ms（−1.3%），二次请求前缀命中 6635 tokens、输出一致。
+- decode A/B（`test_mtp`+`test_lookup`）：计数 104.3→104.0、散文 63.3→62.8、needle 52.2→52.0、
+  copyedit 116.7→116.2 tok/s（均 <0.5%，MTP 计数逐项相同），4K 以下固定 384-token 输出
+  SHA-256 一致。
+
+质量门（8092 nvfp4 生产同配，单引擎）：GSM8K **98/100**（misses 12/87，与基线逐题相同）、
+MMLU **89/100**（11 道错题与基线逐题相同）、HumanEval-30 **30/30**，质量不降。
+
+上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
+2.01 GiB、媒体缓存后缀命中 916 与看板实时刷新。
