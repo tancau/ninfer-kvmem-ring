@@ -1743,3 +1743,22 @@ A/B（8092/C: 模型，nvfp4/chunk256/host1536，102,769-token 媒体 prompt）�
   `prompt_ms` 约 69.1→71.8s。
 - 原因：共享内存/寄存器使驻留 CTA 减半，key 读取再减半的收益远小于 occupancy 损失。
 - 结论：回退保持 `kMmaQueries=16`；生产已恢复（8092 无占用、8082/8081/8080 全 200）。
+
+## 第三轮阶段 28：稀疏注意力/indexer 微架构候选复测（2026-12-23，全部否决）
+
+在阶段 26 基础上继续攻 QSA 热点，逐项以 102K 媒体 profile / 非 profile A/B 验证：
+
+1. `sparse_attention_kernel` 每 warp 处理 2 个 query head（共享 K/V 加载与 FP16→FP32
+   转换）：profile 中 `qsa_attn` 18.05→15.44s，但非 profile `prompt_ms`
+   68,208 vs 68,329/68,512ms（无端到端收益），寄存器 54→76；回退。
+2. NVFP4 tile 改为 FP32 共享存储（每 CTA 一次 FP16→FP32，避免每 warp 重复转换）：
+   共享 24.7→41.1 KiB、带宽翻倍，`qsa_attn` 18.05→**37.12s**，总 span
+   68.31→87.32s；确认稀疏注意力同时受共享内存带宽限制；回退。
+3. NVFP4 E2M1x2 解码用 256 项全局 LUT（`__ldg`）代替位运算：
+   `qsa_attn` 约 19.2s，`prompt_ms` 68,208→70,379ms；L1 随机查表不如寄存器位运算；回退。
+4. `qsa_select_kernel` 线程数 512→256（BlockScan 256）：`qsa_idx` 6.17→6.28s，
+   总 span 68.31→69.38s；无收益；回退。
+
+结论：阶段 26 的 16-query indexer 批与共享单 tile 仍是当前最优；进一步大幅降低
+`qsa_attn` 需在保持质量的前提下改写为张量核/多 token 复用内核，现有标量实现已接近共享
+带宽/指令组合极限。生产恢复为阶段 26 构建 `106-g050b1f95`，三端口全 200。
