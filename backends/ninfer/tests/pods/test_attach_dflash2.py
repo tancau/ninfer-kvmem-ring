@@ -249,3 +249,34 @@ def test_target_feature_refused(tmp_path):
     with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
         with pytest.raises(ValueError, match="target_feature"):
             attach(base, Encoded(gguf), raw, tmp_path / "no.ninfer")
+
+
+@pytest.mark.parametrize("matrix_format", ["q4_0"])
+@pytest.mark.parametrize("codebook_format", ["bf16", "q4_0"])
+def test_safetensors_quantized_projections_and_codebooks(tmp_path, matrix_format,
+                                                        codebook_format):
+    path, base_path, arrays = radix_inputs(tmp_path)
+    out = tmp_path / "result.ninfer"
+    with Artifact(base_path) as base:
+        encoded = SafetensorsEncoded(path, matrix_format, codebook_format)
+        report = attach(base, encoded, RADIX, out)
+    assert report["transformation"]["dflash2_bytes"] > 0
+    with Artifact(out) as result:
+        d = result.directory
+        q = d.bindings["dflash2/layers/0/attention/query"]["object"]
+        assert result.by_id[q].format == "gguf_" + matrix_format
+        assert result.by_id[q].layout == "gguf_blocks_v1"
+        expected_rows = Q * (H // 32) * 18
+        assert len(result.read_object(q)) == expected_rows
+        for name in ("predecessor_codebook", "successor_codebook"):
+            book = d.bindings[f"dflash2/candidate_selector/{name}"]["object"]
+            if codebook_format == "bf16":
+                assert result.by_id[book].format == "bf16"
+                assert result.read_object(book) == arrays[f"candidate_selector.{name}"].tobytes()
+            else:
+                assert result.by_id[book].format == "gguf_q4_0"
+                assert result.by_id[book].layout == "gguf_blocks_v1"
+                assert len(result.read_object(book)) == VOCAB * (RANK // 32 * 18)
+        uses = {(u["parameter"], u["input"]): u.get("activation_policy") for u in d.uses}
+        assert uses[("dflash2/layers/0/mlp/down", "dflash2/layers/0/mlp_product")] == "AllowA8"
+        assert not any(p.endswith("codebook") for p, _ in uses)

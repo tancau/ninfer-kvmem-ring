@@ -1979,3 +1979,52 @@ A/B（8092，nvfp4、host1536、chunk256、并发 1；C: `full-dflash2.ninfer` +
 
 结论：生产现运行 DFlash2（4 drafts / floor0.7 / lookup8 / expert-profile-dflash2），
 保留 MTP 方案作为回退；工作树干净，计划文档与提交 `7ad7183c1` 同步。
+
+## 第四轮阶段 35：DFlash2 权重压缩、参数细扫与逐轮 profiling（2026-12-24）
+
+1. 权重压缩（`attach_dflash2.py` 新增 `--matrix-format q4_0`、`--codebook-format q4_0`，
+   ggml blocks 存放，selector 直接读取 Q4_0 codebook；单元测试 15 passed）：
+   - `q8c4`（Q8_0 投影 + Q4_0 codebook）：101,906-token 长上下文 decode **60.79 tok/s**
+     （原 Q8_0/BF16 基线 58.79，+3.4%），accepted 286/792 与原版 285/796 基本一致；
+     证明 codebook Q4_0 不损接受率。
+   - `q4c4`（Q4_0 投影 + Q4_0 codebook）：`C:\qwen4-artifacts\full-dflash2-q4c4.ninfer`
+     （16,619,114,752 B，artifact id `a9cd1dd9139e406297ee3008465d8555`）；DFlash2 对象
+     从 **514.17 MiB 降到 212.13 MiB**（gguf_q4_0 49 对象 211.92 MiB + bf16 32 对象
+     0.21 MiB，省 **302.04 MiB**）。auto expert cache 约 +200 MiB（3522–3567 vs
+     3355–3400 MiB，随桌面 GPU 占用波动），prefill 持平；短上下文与原版相同/略快，
+     count/prose/code 输出 SHA 与旧配置一致。
+2. 参数细扫（q4c4，8092，nvfp4/host1536/chunk256，单引擎）：
+   - floor 0.6–0.95：prose 随 floor 升高而提升，0.9 附近最优；lookup 4/12 对比 8 无收益；
+     drafts 5/6 把 count 提升到 113–122 tok/s，但 prose/long 有取舍。
+   - 候选汇总（4d/floor0.7 为旧生产基线；count 为稳态，prose 为 prose2）：
+     | 配置 | count | prose2 | code | needle10k | zh-prose | math | 101K decode |
+     |---|---:|---:|---:|---:|---:|---:|---:|
+     | 旧生产 Q8/BF16 4d/f0.7 | 103.2–106.9 | 71.4–73.4 | 69.8–70.7 | 44.3 | - | - | 58.8–58.95 |
+     | q4c4 4d/f0.7 | 105.3 | 72.4–73.2 | 70.3 | - | 72.15 | 82.10 | 61.45 |
+     | **q4c4 6d/f0.9（采用）** | **117.8–119.2** | **75.3–76.4** | **72.5** | 48.9 | 73.00 | **84.98** | **65.1** |
+     | q4c4 4d/f0.9 | 106.9 | 75.1–75.7 | 71.6 | 49.0 | 73.91 | 82.88 | **66.62** |
+     | q4c4 3d/f0.8 | 106.5 | 76.0 | **74.5** | **50.6** | 72.91 | 81.82 | **67.62** |
+     | q4c4 6d/f0.8 | 118.8 | 73.3–73.9 | 70.5 | 47.4 | - | - | - |
+   - 选择 **6 drafts / floor 0.9 / lookup 8**：chat/math/code/count 整体更快，长上下文
+     仍比旧生产高约 10%；d4/f0.9 与 d3/f0.8 保留为长上下文优先备选。
+   - 长上下文验证（q4c4 6d/f0.9）：TEXT 101,870 短回答 52.4 tok/s、prefill 67.06s、
+     marker `BLUE-FALCON-7391` 正确；MEDIA 102,775 69.3 tok/s、prefill 68.16s、
+     marker+红圈答案 `BLUE-FALCON-7391, red.` 正确。
+3. 完整质量门（q4c4 6d/f0.9）：GSM8K **98/100**（misses 12/87）、MMLU **89/100**
+   （同 11 道错题）、HumanEval-30 **30/30**，与旧配置逐题一致。
+4. 逐轮 profiling（临时 `Q4_DFLASH_PROFILE` 插桩，仅用于测量，未合入）：
+   - 短上下文 count+prose（855 轮）：mean **33.52 ms/round**；target verify
+     **28.67 ms（85.5%）**、DFlash2 propose 3.42 ms（10.2%）、context materialize
+     0.55 ms（1.6%）、sample/accept 0.12 ms，commit 其余约 0.7 ms；w 分布
+     `{2:402,3:217,4:78,5:30,6:10,7:118}`。
+   - 101K 长上下文（211 轮）：mean **37.52 ms/round**；target verify **32.85 ms（87.5%）**、
+     propose 3.51 ms（9.4%）、context 0.55 ms（1.5%）、commit 1.02 ms、sample 0.15 ms；
+     w 分布 `{2:123,3:43,4:20,5:11,6:5,7:9}`。
+   - 结论：每轮主成本是 target verify（QSA 稀疏注意力 + MoE），DFlash2 propose 仅约 10%、
+     context 约 1.5%；继续优化应优先 target verify/expert cache/稀疏注意力或自适应草稿宽度，
+     单独压 drafter 内核收益上限约 2–3%。
+5. 生产切换：`Start-Qwen4-Prod.ps1` 模型改为
+   `C:\qwen4-artifacts\full-dflash2-q4c4.ninfer`，profile 改为
+   `C:\qwen4-artifacts\expert-profile-dflash2-q4c4.bin`，参数改为
+   `--spec dflash2 --draft-tokens 6 --draft-min-p 0.9 --lookup-ngram 8`；旧
+   `full-dflash2.ninfer`/`expert-profile-dflash2.bin` 与旧启动脚本备份保留，可回退。
