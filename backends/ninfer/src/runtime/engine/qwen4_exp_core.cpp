@@ -55,8 +55,9 @@ namespace {
 
 // Prompt chunks in one prefill step while other requests decode (see prefill_step).
 constexpr std::uint32_t kPeerSpanChunks = 2;
-// Media prompts above this length run without MTP drafting (executor's media prompt limit).
-constexpr std::size_t kMediaDraftMaxPrompt = 65536;
+// Prompts above this length run without MTP drafting: at long context each draft pass costs more
+// than the accepted tokens save, in prompt catch-up as well as decode.
+constexpr std::size_t kDraftMaxPrompt = 65536;
 
 using Clock = std::chrono::steady_clock;
 
@@ -1526,8 +1527,7 @@ struct Qwen4ExpCore::Impl {
             // A drafting request resumes only from a state its MTP block followed: a read's
             // prompt passes skip the block (stop_drafting). Media prompts above the MTP limit do
             // not draft, so they may resume states without MTP state.
-            const bool drafting = drafts_for(r) &&
-                                  (!r.media || prompt_n <= kMediaDraftMaxPrompt);
+            const bool drafting = drafts_for(r) && prompt_n <= kDraftMaxPrompt;
             const bool whole             = r.branches != nullptr;
             const std::uint32_t live     = drafting && !executor.can_draft(s)
                                                ? 0
@@ -1576,7 +1576,7 @@ struct Qwen4ExpCore::Impl {
         // first suffix chunk.
         r.media_staged = r.media && reused > 0 && media_prefix_complete(prompt_data, reused);
         skip_drafter(r);
-        if (r.media && prompt_n > kMediaDraftMaxPrompt && drafts_for(r)) {
+        if (prompt_n > kDraftMaxPrompt && drafts_for(r)) {
             instance.executor->stop_drafting(s);
         }
         if (drafts_for(r)) {
@@ -1968,8 +1968,7 @@ struct Qwen4ExpCore::Impl {
         // A prompt admitted with nothing to resume may find a prefix another request stored while
         // it waited (the shared state of reads that arrived together): start there.
         if (reuse_prefixes && r.reusable && r.prefilled == 0) {
-            const bool drafting = drafts_for(r) &&
-                                  (!r.media || prompt_n <= kMediaDraftMaxPrompt);
+            const bool drafting = drafts_for(r) && prompt_n <= kDraftMaxPrompt;
             const auto [image, from_store] =
                 find_stored(r.prompt_tokens, drafting, r.branches != nullptr, prompt_data);
             if (from_store > 0) {
@@ -1985,7 +1984,7 @@ struct Qwen4ExpCore::Impl {
                         r.media && media_prefix_complete(prompt_data, from_store);
                     instance.executor->set_rope_delta(r.slot, prompt_data.rope_delta);
                     skip_drafter(r);
-                    if (r.media && prompt_n > kMediaDraftMaxPrompt && drafts_for(r)) {
+                    if (prompt_n > kDraftMaxPrompt && drafts_for(r)) {
                         instance.executor->stop_drafting(r.slot);
                     }
                     std::lock_guard lock(stats_mutex);

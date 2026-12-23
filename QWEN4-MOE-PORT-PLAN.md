@@ -1808,3 +1808,34 @@ Qwen4 稀疏注意力上张量核，必须同时复刻或证明累加顺序足�
 结论：阶段 26 构建仍是质量门通过的最优版本（102K 预填 68.2s / 1507 tok/s，启动 22s）；
 进一步显著收益需要复刻累加语义的张量核重写或 MoE/GDN 内核级重构，当前纯调度层已无明显空间。
 生产恢复阶段 26 构建 `108-gf7d841f4`，三端口全 200。
+
+## 第三轮阶段 31：长上下文（>64K）关闭 MTP 草稿 + 长上下文完整答案验证（2026-12-23，已上线）
+
+背景：用户询问长上下文是否测试。此前 >100K 媒体只验证了首轮预填时序/前缀复用，并
+未在最新构建上验证最终答案；且生产只对媒体 prompt >64K 关闭 MTP（阶段 6 阈值），文本
+prompt >64K 仍开启 MTP。
+
+实测（8092，C: 模型、nvfp4、host1536、chunk256，`long-messages-98k` 归档 marker 位于
+第 183k 字符处，全文约 101–103K tokens）：
+
+- **TEXT 101,870 tokens（修复前，MTP 开启）**：marker 答对 `BLUE-FALCON-7391`；
+  prefill **80.32s / 1268 tok/s**，decode **8.3 tok/s**（8 轮 MTP 仅接受18/23 draft，
+  每轮长上下文 draft+verify 太贵），总 83.52s。
+- **TEXT 101,870 tokens（修复后，MTP 关闭）**：marker 答对；prefill **67.33s / 1513 tok/s**
+  （−12.99s / −16.2%），decode **36.8 tok/s（4.4×）**，总 68.47s。
+- **MEDIA 102,775 tokens（归档 marker + 红圈图片）**：答案
+  `BLUE-FALCON-7391; red`（marker 与颜色均正确）；prefill **68.40s / 1491 tok/s**，
+  decode 46.3 tok/s（媒体 >64K 自阶段 6 已关闭 MTP，保持不变）。
+- 16K needle decode：`test_mtp.py` 每轮均 `needle hit: True`（保留 MTP 区间）。
+
+改动：`qwen4_exp_core.cpp` 将 `kMediaDraftMaxPrompt`（65536）扩展为所有 prompt 的
+`kDraftMaxPrompt`：`prompt_n > 65536` 时在 `begin()`/前缀水合后调用
+`executor->stop_drafting(slot)`，并把前缀复用路径的 `drafting` 判定统一为
+`drafts_for(r) && prompt_n <= kDraftMaxPrompt`。≤64K 文本/媒体（包括 MTP 接受率高的
+16K needle、媒体 QA）仍使用 MTP；>64K 走非投机解码。与媒体阈值语义一致，无新参数。
+
+质量门（8092 nvfp4 生产同配，单引擎；质量集均 <64K，MTP 行为不变）：GSM8K **98/100**
+（misses 12/87）、MMLU **89/100**（同 11 道错题）、HumanEval-30 **30/30**，质量不降。
+
+上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
+2.01 GiB、媒体缓存后缀命中 916 与看板实时刷新。
