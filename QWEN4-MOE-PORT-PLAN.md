@@ -1951,3 +1951,31 @@ A/B（8092，nvfp4、host1536、chunk256、并发 1；C: `full-dflash2.ninfer` +
 `expert-profile-dflash2.bin`），现已支持 >64K 文本/媒体长上下文并取得约 +18%~25% 的
 稳态长上下文 decode 提升；生产默认继续 MTP。提交并干净重编后恢复生产，验证
 8082/8081/8080 全 200、capacity nvfp4 / runtime 2.01 GiB。
+
+## 第四轮阶段 34：生产切换到 DFlash2（2026-12-24，已上线）
+
+将 `I:\Bonsai-Project\Bonsai-App\Start-Qwen4-Prod.ps1` 从 MTP 切换为 DFlash2：
+- 模型：`C:\qwen4-artifacts\full-dflash2.ninfer`（I: 回退路径
+  `I:\Bonsai-Project\qwen4-artifacts\dflash2-qwen4\full-dflash2.ninfer`）
+- profile：`C:\qwen4-artifacts\expert-profile-dflash2.bin`（同时作为 seed 与
+  `--expert-profile-out`）
+- 参数：`--spec dflash2 --draft-tokens 4 --draft-min-p 0.7 --lookup-ngram 8`，
+  移除 `--adaptive-mtp`；其余生产参数不变（nvfp4、kv-resident 512、prefill-chunk 256、
+  host cache 1536、expert-misses mapped、vision、disk-kv restore）。
+- 原 MTP 启动脚本备份在
+  `C:\Users\Administrator\AppData\Local\Temp\opencode\qwen4-link\Start-Qwen4-Prod.ps1.mtp-bak`，
+  可一键回退。
+
+上线验证（版本 `0.12.0-rtx3090+ssd-fork-20261130-113-g7ad7183c1`）：
+- 8082/8081/8080 全部 HTTP **200**；8082 `/health` 与 8081 `/health` 版本一致。
+- 启动日志：`DFlash2 speculative decoding, 4 drafts a round`；engine ready 19.3s；
+  state 1010 MiB、workspace 1023 MiB、expert cache 3400 MiB；capacity KV 131,072 tokens、
+  nvfp4、runtime 1.99 GiB、free 753.4 MiB。
+- 实测请求（8082 chat）：`kvmem.speculative.backend = "dflash2"`，accepted 11/16（68.8%），
+  decode 49.7 tok/s（短 16-token 输出）。
+- 生产媒体后缀检查：首轮红圈回答 `Red`；第二轮蓝圈 `prompt_n=914, cache_n=916`
+  (`private_turn_closure` 后缀命中)，`predicted_per_second=75.4 tok/s`，媒体缓存与
+  WebUI 链路正常。
+
+结论：生产现运行 DFlash2（4 drafts / floor0.7 / lookup8 / expert-profile-dflash2），
+保留 MTP 方案作为回退；工作树干净，计划文档与提交 `7ad7183c1` 同步。
