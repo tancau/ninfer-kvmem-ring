@@ -1650,3 +1650,38 @@ A/B（8092，nvfp4/chunk256/host1536，102,769-token 媒体 prompt，同构建�
   专家读取未造成回归。
 - 生产恢复后 8082/8081/8080 全 200、capacity nvfp4 / runtime 2.01 GiB / workspace
   960 MiB / expert cache 3801 MiB、媒体后缀命中 916 且 fresh 蓝圈答 `Blue`，看板实时刷新。
+
+## 第三轮阶段 24：generic hyper-connection 融合投影写回与归一化（2026-12-23，已上线）
+
+动机：阶段 22 后 102K 预填 71.2s，剩余分段 profiler 显示 hyper-connection 占 **9.5s**
+（`hread` 4.47s + `hwrite` 5.02s，`Q4_PREFILL_PROFILE` 新增 `parts[ple/hread/hwrite]`）。
+generic 2048/256 路径的 `read_generic` 在 `y != nullptr` 时先跑 `write_stack_generic`
+（读+写 33.5 MiB FP32 stack）再跑 `normalize_generic`（再次读 33.5 MiB stack），与 2560
+路径已有的 `hc_norm_kernel<..., Write=true>` 融合形式不一致。
+
+改动（`hyper_connection.cu`）：
+- `normalize_generic` 接受可选 `y` / `previous_inject`，直接调用
+  `hc_norm_kernel<Hidden, true, Output>`：在同一寄存器值上完成 `fmaf(y, inject, stack)`
+  写回并计算归一化，再写 `normalized`/`normalized_bf16`；与 2560 路径语义一致，算术
+  逐位不变（写回表达式与舍入相同，归一化读取同一批寄存器值）。
+- `read_generic` 移除独立的 `write_stack_generic` 调用，只保留输入形状校验。
+- 曾尝试把 4 个 stream 的 Q8 inject GEMV 合并为一个 kernel（2 tokens/CTA 复用归一化
+  输入），profile 显示 `hread` 4.47→4.58s（L2 已缓存跨 stream 输入，合并只增加寄存器
+  压力/串行依赖），无收益已回退，只保留本融合改动。
+- `executor.cpp` 的 `Q4_PREFILL_PROFILE` 新增每 span `parts[ple/hread/hwrite]` CUDA
+  event 统计（默认关闭，无生产开销），用于后续定位。
+
+A/B（8092/C: 模型，nvfp4/chunk256/host1536）：
+- 102K 媒体预填 `prompt_ms` 71,209→**70,889ms**（−0.32s / −0.45%，prefill 1443→**1450
+  tok/s**）；profile 配对 `hwrite` 5.02→**4.62s**（含 inject 试验；单独 norm 融合约
+  −0.5s），`hread` 保持 4.47s，workspace 960 MiB / runtime 2.01 GiB / expert cache 3801
+  MiB 不变。
+- 固定 1,524-token prompt 输出 SHA-256 两边完全相同（`077fe0b9…`）；`test_mtp` 计数
+  103.9→104.4、散文 62.7→63.0、16K needle 51.9→52.1（命中）、copyedit 116.2→116.3
+  tok/s，MTP 接受计数逐项相同。
+
+质量门（8092 nvfp4 生产同配，单引擎）：GSM8K **98/100**、MMLU **89/100**、HumanEval-30
+**30/30**，错题与阶段 22 逐题相同，质量不降。
+
+上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
+2.01 GiB、媒体缓存后缀命中 916 与看板实时刷新。

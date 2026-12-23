@@ -762,8 +762,11 @@ struct Executor::Impl {
     bool prefill_profile = false;
     std::vector<cudaEvent_t> span_events;
     std::vector<cudaEvent_t> detail_events;
+    std::vector<cudaEvent_t> part_events; // per layer: PLE pair + 4 events per hyper tile
     std::size_t detail_max_chunks = 0;
+    std::size_t part_tiles = 0;
     double profile_att_ms = 0.0, profile_moe_ms = 0.0, profile_total_ms = 0.0;
+    double profile_ple_ms = 0.0, profile_hyper_read_ms = 0.0, profile_hyper_write_ms = 0.0;
     std::uint32_t profile_spans = 0, profile_tokens = 0;
 
     // Vision (a model loaded with its tower), on rank 0 beside the token embedding: the encoder's
@@ -3285,8 +3288,15 @@ struct Executor::Impl {
                 std::max<std::size_t>(1, span_tokens / std::max<std::uint32_t>(1, c));
             detail_events.assign(layers.size() * detail_max_chunks * 8, nullptr);
             for (cudaEvent_t& event : detail_events) { CUDA_CHECK(cudaEventCreate(&event)); }
+            part_tiles = std::max<std::size_t>(
+                1, (std::size_t(span_tokens) + kHyperTileTokens - 1) / kHyperTileTokens);
+            part_events.assign(layers.size() * (part_tiles * 4 + 2), nullptr);
+            for (cudaEvent_t& event : part_events) { CUDA_CHECK(cudaEventCreate(&event)); }
         }
         const auto ev = [&](std::size_t index) { return span_events[index]; };
+        const auto part_ev = [&](std::size_t layer, std::size_t slot) {
+            return part_events[layer * (part_tiles * 4 + 2) + slot];
+        };
         if (profile) { CUDA_CHECK(cudaEventRecord(ev(0), st)); }
         bool span_profiled = false;
         float* const own_stack = rank.stack;
@@ -3356,6 +3366,7 @@ struct Executor::Impl {
                 const LayerPlan& plan = layers[i];
                 LayerState& state     = sequence.layers[i];
                 if (profile) { CUDA_CHECK(cudaEventRecord(ev(1 + 3 * i), st)); }
+                if (profile) { CUDA_CHECK(cudaEventRecord(part_ev(i, 0), st)); }
                 if (plan.ple && !rows_waited) {
                     await_rows(rank);
                     CUDA_CHECK(cudaMemcpyAsync(span_rows.p, span_host_rows->data(),
@@ -3375,13 +3386,18 @@ struct Executor::Impl {
                         run_ple(plan, state, rank, part);
                     }
                 }
+                if (profile) { CUDA_CHECK(cudaEventRecord(part_ev(i, 1), st)); }
                 // Hyper-connection reads and write-reads run over a whole tile of tokens at
                 // once: the token-wise ops share one set of weight dequantizations and larger
                 // GEMMs instead of repeating them per chunk.
-                for (std::size_t k0 = 0; k0 < chunks; k0 += hyper_chunks) {
+                std::size_t hyper_tile = 0;
+                for (std::size_t k0 = 0; k0 < chunks; k0 += hyper_chunks, ++hyper_tile) {
                     const std::size_t k1          = std::min(chunks, k0 + hyper_chunks);
                     const std::size_t tile_tokens = std::min<std::size_t>(n, k1 * c) - k0 * c;
                     const auto tile_count         = static_cast<std::int32_t>(tile_tokens);
+                    if (profile) {
+                        CUDA_CHECK(cudaEventRecord(part_ev(i, 2 + hyper_tile * 4), st));
+                    }
                     Tensor stack_tile(chunk_stack(k0), DType::FP32, {h, hc, tile_count});
                     Tensor mixed_tile(static_cast<std::byte*>(span_mixed.p) +
                                           k0 * c * std::size_t(h) * 2,
@@ -3394,6 +3410,9 @@ struct Executor::Impl {
                         ops::hyper_connection_read(stack_tile, plan.attn_hc.weights(),
                                                    config.rms_norm_eps, *rank.workspace, mixed_tile,
                                                    &inject_tile, st);
+                    }
+                    if (profile) {
+                        CUDA_CHECK(cudaEventRecord(part_ev(i, 2 + hyper_tile * 4 + 1), st));
                     }
                     for (std::size_t k = k0; k < k1; ++k) {
                         const std::int32_t t = count_of(k);
@@ -3430,12 +3449,18 @@ struct Executor::Impl {
                         }
                     }
                     rank.y = own_y;
+                    if (profile) {
+                        CUDA_CHECK(cudaEventRecord(part_ev(i, 2 + hyper_tile * 4 + 2), st));
+                    }
                     {
                         auto scope = rank.workspace->scope();
                         const Tensor attn_y(span_attn_y.p, DType::BF16, {h, tile_count});
                         ops::hyper_connection_write_read(
                             stack_tile, attn_y, inject_tile, plan.mlp_hc.weights(),
                             config.rms_norm_eps, *rank.workspace, mixed_tile, &inject_tile, st);
+                    }
+                    if (profile) {
+                        CUDA_CHECK(cudaEventRecord(part_ev(i, 2 + hyper_tile * 4 + 3), st));
                     }
                 }
                 if (profile) { CUDA_CHECK(cudaEventRecord(ev(1 + 3 * i + 1), st)); }
@@ -3528,7 +3553,22 @@ struct Executor::Impl {
                 moe_ms += ms;
             }
             double gdn_phase[4] = {}, qsa_phase[4] = {};
+            double ple_ms = 0.0, hyper_read_ms = 0.0, hyper_write_ms = 0.0;
+            const std::size_t hyper_chunks =
+                std::max<std::size_t>(1, kHyperTileTokens / std::max<std::uint32_t>(1, static_cast<std::uint32_t>(c)));
+            const std::size_t hyper_tiles = (chunks + hyper_chunks - 1) / hyper_chunks;
             for (std::size_t i = 0; i < layers.size(); ++i) {
+                float ms = 0.0F;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, part_ev(i, 0), part_ev(i, 1)));
+                ple_ms += ms;
+                for (std::size_t ti = 0; ti < hyper_tiles; ++ti) {
+                    CUDA_CHECK(
+                        cudaEventElapsedTime(&ms, part_ev(i, 2 + ti * 4), part_ev(i, 2 + ti * 4 + 1)));
+                    hyper_read_ms += ms;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, part_ev(i, 2 + ti * 4 + 2),
+                                                    part_ev(i, 2 + ti * 4 + 3)));
+                    hyper_write_ms += ms;
+                }
                 for (std::size_t k = 0; k < chunks; ++k) {
                     const cudaEvent_t* const pe =
                         &detail_events[(i * detail_max_chunks + k) * 8];
@@ -3542,23 +3582,32 @@ struct Executor::Impl {
             profile_att_ms += att_ms;
             profile_moe_ms += moe_ms;
             profile_total_ms += total_ms;
+            profile_ple_ms += ple_ms;
+            profile_hyper_read_ms += hyper_read_ms;
+            profile_hyper_write_ms += hyper_write_ms;
             ++profile_spans;
             profile_tokens += static_cast<std::uint32_t>(n);
             std::fprintf(stderr,
                          "[prefill] span tokens=%zu total=%.1fms att=%.1fms (gdn=%.1f qsa=%.1f) "
                          "moe=%.1fms other=%.1fms gdn[proj=%.1f conv=%.1f dnet=%.1f out=%.1f] "
-                         "qsa[proj=%.1f idx=%.1f attn=%.1f out=%.1f]\n",
+                         "qsa[proj=%.1f idx=%.1f attn=%.1f out=%.1f] "
+                         "parts[ple=%.1f hread=%.1f hwrite=%.1f]\n",
                          n, total_ms, att_ms, gdn_ms, qsa_ms, moe_ms, total_ms - att_ms - moe_ms,
                          gdn_phase[0], gdn_phase[1], gdn_phase[2], gdn_phase[3], qsa_phase[0],
-                         qsa_phase[1], qsa_phase[2], qsa_phase[3]);
+                         qsa_phase[1], qsa_phase[2], qsa_phase[3], ple_ms, hyper_read_ms,
+                         hyper_write_ms);
             if (next.empty()) {
                 std::fprintf(stderr,
-                             "[prefill] TOTAL spans=%u tokens=%u total=%.0fms att=%.0fms "
+                             "[prefill] total spans=%u tokens=%u total=%.0fms att=%.0fms "
                              "moe=%.0fms other=%.0fms\n",
                              profile_spans, profile_tokens, profile_total_ms, profile_att_ms,
                              profile_moe_ms,
                              profile_total_ms - profile_att_ms - profile_moe_ms);
+                std::fprintf(stderr,
+                             "[prefill] parts ple=%.0fms hyper_read=%.0fms hyper_write=%.0fms\n",
+                             profile_ple_ms, profile_hyper_read_ms, profile_hyper_write_ms);
                 profile_att_ms = profile_moe_ms = profile_total_ms = 0.0;
+                profile_ple_ms = profile_hyper_read_ms = profile_hyper_write_ms = 0.0;
                 profile_spans = profile_tokens = 0;
             }
             std::fflush(stderr);

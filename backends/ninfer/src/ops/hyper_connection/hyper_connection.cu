@@ -966,12 +966,26 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
 // mathematics through the BF16 tensor-core products. The kernels are templated over the geometry.
 
 template <std::int32_t Hidden>
-void normalize_generic(const Tensor& stack, const Tensor& norm, float eps, float* normalized,
+void normalize_generic(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
+                       const Tensor& norm, float eps, float* normalized,
                        __nv_bfloat16* normalized_bf16, cudaStream_t stream) {
+    auto* xs           = static_cast<float*>(stack.data);
+    const auto* norm_p = static_cast<const __nv_bfloat16*>(norm.data);
     const dim3 grid(kStreams, stack.ne[2]);
-    hc_norm_kernel<Hidden, false, float><<<grid, Hidden / 4, 0, stream>>>(
-        static_cast<float*>(stack.data), nullptr, nullptr,
-        static_cast<const __nv_bfloat16*>(norm.data), eps, normalized, normalized_bf16);
+    if (y == nullptr) {
+        hc_norm_kernel<Hidden, false, float><<<grid, Hidden / 4, 0, stream>>>(
+            xs, nullptr, nullptr, norm_p, eps, normalized, normalized_bf16);
+    } else if (y->dtype == DType::FP32) {
+        hc_norm_kernel<Hidden, true><<<grid, Hidden / 4, 0, stream>>>(
+            xs, static_cast<const float*>(y->data),
+            static_cast<const float*>(previous_inject->data), norm_p, eps, normalized,
+            normalized_bf16);
+    } else {
+        hc_norm_kernel<Hidden, true><<<grid, Hidden / 4, 0, stream>>>(
+            xs, static_cast<const __nv_bfloat16*>(y->data),
+            static_cast<const float*>(previous_inject->data), norm_p, eps, normalized,
+            normalized_bf16);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1065,7 +1079,15 @@ void read_generic(const Tensor& stack, const Tensor* y, const Tensor* previous_i
             "mixed must be contiguous BF16 [hidden, tokens]");
     if (y != nullptr) {
         require(previous_inject != nullptr, "previous inject weights come with y");
-        write_stack_generic<Hidden>(stack, *y, *previous_inject, stream);
+        require((y->dtype == DType::BF16 || y->dtype == DType::FP32) && y->is_contiguous() &&
+                    y->data != nullptr && y->ne[0] == Hidden && y->ne[1] == tokens &&
+                    y->ne[2] == 1 && y->ne[3] == 1,
+                "y must be contiguous BF16 or FP32 [hidden, tokens]");
+        require(previous_inject->dtype == DType::FP32 && previous_inject->is_contiguous() &&
+                    previous_inject->data != nullptr && previous_inject->ne[0] == kStreams &&
+                    previous_inject->ne[1] == tokens && previous_inject->ne[2] == 1 &&
+                    previous_inject->ne[3] == 1,
+                "inject weights must be contiguous FP32 [4, tokens]");
     }
 
     auto scope             = workspace.scope();
@@ -1088,7 +1110,10 @@ void read_generic(const Tensor& stack, const Tensor* y, const Tensor* previous_i
     };
     const __nv_bfloat16* down_w = operand(weights.down, Lowrank, kWidth);
     const __nv_bfloat16* up_w   = operand(weights.up, kWidth, Lowrank);
-    normalize_generic<Hidden>(stack, *weights.norm, eps, static_cast<float*>(normalized.data),
+    // The projected write and the norm share one pass over the FP32 stack, as the 2560 path's
+    // normalize() does: the stack is updated and normalized from the same registers.
+    normalize_generic<Hidden>(stack, y, previous_inject, *weights.norm, eps,
+                              static_cast<float*>(normalized.data),
                               static_cast<__nv_bfloat16*>(normalized_bf16.data), stream);
     auto* products_p = static_cast<float*>(products.data);
     gemm_bf16(stream, Lowrank, tokens, kWidth, down_w,
