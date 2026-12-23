@@ -1786,3 +1786,25 @@ A/B（8092/C: 模型，nvfp4/chunk256/host1536，102,769-token 媒体 prompt）�
 结论：违反“不降质量”红线，**整体回退**，不保留任何张量核分数改动。这也说明若要让
 Qwen4 稀疏注意力上张量核，必须同时复刻或证明累加顺序足以通过完整质量门，工程风险很高。
 生产恢复阶段 26 构建 `107-gb1e00f87`，三端口全 200。
+
+## 第三轮阶段 30：预填调度/微调候选复测（2026-12-23，全部否决）
+
+阶段 29 张量核路线因质量门否决后，继续测试不改变算子内循环的调度/内存级候选：
+
+1. `kHyperTileTokens` 1024→2048（hyper 调用数减半，workspace +4 MiB，仅 span_attn_y 翻倍）：
+   profile `hread` 4.45→4.23s、`hwrite` 4.54→4.24s，但非 profile `prompt_ms` 约 68.2s
+   无净收益，且 102K 生成尾部由 `The user asks two questions: 1` 变为
+   `The user asks two questions: the marker`（cuBLAS GEMM n=2048 与 n=1024 的数值/累加差异
+   改变生成轨迹）；回退。
+2. `kSpanChunks` 16→32（span 4096→8192，workspace 960→1112 MiB、expert cache 3801→3649）：
+   `prompt_ms` 68,880ms（vs 68,208），无收益；回退。
+3. 预填 chunk 循环的 positions/rope/mrope 每次 layer×chunk `cudaMemcpyAsync` 改为直接指向
+   span plane 切片（消除约 3.7 万次 1–3 KiB D2D 拷贝）：`prompt_ms` 69,044ms 无可见收益
+   （拷贝成本已被 GPU 执行隐藏）；回退保持代码简洁。
+4. `run_group` 将 8 次 256-token `moe_route` 合并为一次 2048-token 调用（共享/补齐 workspace
+   到 `moe_route_workspace_bytes(2048)`）：MoE 21.14→20.98s（−0.16s），总 span
+   68.31→68.41s（噪声），收益可忽略；回退，避免 router cuBLAS n 变化带来的潜在路由差异。
+
+结论：阶段 26 构建仍是质量门通过的最优版本（102K 预填 68.2s / 1507 tok/s，启动 22s）；
+进一步显著收益需要复刻累加语义的张量核重写或 MoE/GDN 内核级重构，当前纯调度层已无明显空间。
+生产恢复阶段 26 构建 `108-gf7d841f4`，三端口全 200。
