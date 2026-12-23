@@ -2028,3 +2028,18 @@ A/B（8092，nvfp4、host1536、chunk256、并发 1；C: `full-dflash2.ninfer` +
    `C:\qwen4-artifacts\expert-profile-dflash2-q4c4.bin`，参数改为
    `--spec dflash2 --draft-tokens 6 --draft-min-p 0.9 --lookup-ngram 8`；旧
    `full-dflash2.ninfer`/`expert-profile-dflash2.bin` 与旧启动脚本备份保留，可回退。
+
+上线验证（版本 `0.12.0-rtx3090+ssd-fork-20261130-115-g0b074591f`，提交 `0b074591f`）：
+- 干净重编（删除 build id stamp）；8082/8081/8080 全部 HTTP **200**，8082 与 8081
+  `/health` 版本一致；8092 无占用。
+- 启动日志：`DFlash2 speculative decoding, 6 drafts a round`；engine ready 23.5s；
+  weights **3.72 GiB**（旧 4.02 GiB）、state 1033 MiB、workspace 1025 MiB、
+  expert cache **3698 MiB**；capacity KV 131,072 tokens、nvfp4、runtime 2.01 GiB、
+  free 747.6 MiB。
+- 实测 8082 chat：`backend = "dflash2"`，accepted 12/18（66.7%），
+  accepted_per_position `[3,3,2,2,1,1]`。
+- 生产媒体后缀检查：首轮红圈回答 `Red`；第二轮蓝圈 `cache_n=916`
+  (`private_turn_closure`)，`predicted_per_second=76.2 tok/s`，WebUI/keepalive 正常。
+- 旧 `full-dflash2.ninfer`、`expert-profile-dflash2.bin` 与
+  `Start-Qwen4-Prod.ps1.dflash2-q8.bak`、`Start-Qwen4-Prod.ps1.mtp-bak` 保留；新版
+  artifact 同时备份在 I: 的 `dflash2-qwen4/` 目录，工作树干净。
