@@ -1701,3 +1701,36 @@ A/B（8092/C: 模型，nvfp4/chunk256/host1536）：
   prefill 未从校准获益，且校准额外耗时 2.5 分钟。
 - 结论：当前负载下内置路由档案优于重校准结果，且校准多耗 2.5 分钟启动；**保持内置档案，
   不更新生产 device-profiles.json**，不修改生产参数。生产已恢复（8082/8081/8080 全 200）。
+
+## 第三轮阶段 26：QSA 稀疏注意力共享 tile 与 indexer 16-query 评分批（2026-12-23，已上线）
+
+阶段 24 后 102K 预填约 70.9s，其中 QSA sparse attention 18.85s、QSA indexer 7.65s。
+本阶段做两项逐查询算术不变的优化：
+
+1. `sparse_attention.cu`：`sparse_attention_kernel` 原先把 K 与 V 分别放在两个共享内存
+   tile（32×258×2B ×2 ≈33 KiB + query 8 KiB = 41 KiB），限制 SM 驻留 CTA 数。改为共用
+   一个 tile：先加载/解码 K、评分并完成 online softmax 更新，再把 V 加载/解码到同一
+   tile，最后累加 V；每线程的 score dot、max/sum 更新、值累加顺序完全不变。静态共享内存
+   **41,216→24,704 B**（寄存器 53–56，4 CTA/SM 可驻留）。单独 profile：`qsa_attn`
+   18.85→18.45s（−2.1%）；合并后 profile 18.06s（含运行波动）。
+2. `qsa_indexer.cu`：`qsa_mma_score_kernel` 每个 CTA 共享 64 个 pooled-key block 的 tile，
+   原来只服务 4 个 query（16 行 = 4 query × 4 heads，正好一个 16×16 WMMA tile）。
+   改为 `kMmaQueries=16`（4 个 16-row tile 共用同一 key tile），pooled key 全局读减少
+   **4 倍**，网格 y 相应缩小 4 倍；每个 query 的三项 TF32 MMA 顺序、key tile 与输出
+   完全相同，`keys_workspace` 逐位不变。profile：`qsa_idx` 7.65→**6.17s（−19.3%）**。
+   曾测试 select kernel 的 warp 聚合 histogram（`__match_any_sync`），`qsa_idx`
+   6.17→6.51s 无收益，已回退。
+
+A/B（8092/C: 模型，nvfp4/chunk256/host1536，102,769-token 媒体 prompt）：
+- 基线阶段 24：`prompt_ms` 70,889ms，prefill 1450 tok/s，TTFT 71.13s；
+  阶段 26：`prompt_ms` **68,208ms**（**−2.68s / −3.8%**），prefill **1507 tok/s（+3.9%）**，
+  TTFT **68.48s**；workspace 960 MiB、runtime 2.01 GiB 不变。
+- 固定 1,524-token prompt 输出 SHA-256 两边完全相同（`077fe0b9…`）；102K 媒体输出尾部一致；
+  `test_mtp` 计数 104.2→105.4、散文 63.6→63.2、16K needle 52.6→52.6（命中）、copyedit
+  118.1→117.7 tok/s，MTP 接受计数逐项相同（562/570、413/809、15/15、34/45）。
+
+质量门（8092 nvfp4 生产同配，单引擎）：GSM8K **98/100**（misses 12/87）、MMLU **89/100**
+（11 道错题与基线逐题相同）、HumanEval-30 **30/30**，质量不降。
+
+上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
+2.01 GiB、媒体缓存后缀命中 916 与看板实时刷新。

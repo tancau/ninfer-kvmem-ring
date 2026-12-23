@@ -258,8 +258,10 @@ __global__ void __launch_bounds__(QueryHeads / kKvHeads * 32)
     constexpr bool kRotatedValues =
         Storage == KvCacheStorage::Nvfp4Group16 || Storage == KvCacheStorage::Fp8KeyNvfp4Value;
     __shared__ float query[kGroup][kHeadDim];
-    __shared__ Element keys[kTile * kRowStride];
-    __shared__ Element values[kTile * kRowStride];
+    // Keys and values of a tile reuse one staging tile: keys are scored and reduced to one
+    // weight per lane before the values are staged into the same rows. Halving the staging
+    // footprint lets twice as many CTAs stay resident per SM; the arithmetic order is unchanged.
+    __shared__ Element tile[kTile * kRowStride];
 
     const int t        = blockIdx.x;
     const int kv_head  = blockIdx.y;
@@ -292,42 +294,33 @@ __global__ void __launch_bounds__(QueryHeads / kKvHeads * 32)
     float acc[8]      = {};
     for (int base = begin; base < end; base += kTile) {
         __syncthreads();
-        // Stage the tile: 32 rows of K and V, 4-byte words (the padded rows are not 16B aligned).
+        // Stage the tile's keys: 32 rows, 4-byte words (the padded rows are not 16B aligned).
         if constexpr (kQuantized) {
             for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
                 const int row = i / kChunks, c = i % kChunks;
                 const int index             = base + row;
-                unsigned kw[kWordsPerChunk] = {}, vw[kWordsPerChunk] = {};
+                unsigned kw[kWordsPerChunk] = {};
                 if (index < end) {
                     const int p = position_at(blocks, count, tail_begin, index);
                     decode_key<Storage, Shift>(planes, block_table, kv_head, p, c, kw);
-                    decode_value<Storage, Shift>(planes, block_table, kv_head, p, c, vw);
                 }
-                auto* key_words = reinterpret_cast<unsigned*>(&keys[row * kRowStride + c * kChunk]);
-                auto* value_words =
-                    reinterpret_cast<unsigned*>(&values[row * kRowStride + c * kChunk]);
+                auto* key_words = reinterpret_cast<unsigned*>(&tile[row * kRowStride + c * kChunk]);
 #pragma unroll
-                for (int w = 0; w < kWordsPerChunk; ++w) {
-                    key_words[w]   = kw[w];
-                    value_words[w] = vw[w];
-                }
+                for (int w = 0; w < kWordsPerChunk; ++w) { key_words[w] = kw[w]; }
             }
         } else {
             const auto* k_pages = static_cast<const __nv_bfloat16*>(planes.k);
-            const auto* v_pages = static_cast<const __nv_bfloat16*>(planes.v);
             for (int i = threadIdx.x; i < kTile * (kHeadDim / 2); i += kThreads) {
                 const int row = i / (kHeadDim / 2), pair = i % (kHeadDim / 2);
                 const int index = base + row;
-                unsigned kw = 0, vw = 0;
+                unsigned kw = 0;
                 if (index < end) {
                     const int p               = position_at(blocks, count, tail_begin, index);
                     const std::int64_t offset =
                         plane_offset<kHeadDim, Shift>(block_table, kv_head, p, 2 * pair);
                     kw = *reinterpret_cast<const unsigned*>(k_pages + offset);
-                    vw = *reinterpret_cast<const unsigned*>(v_pages + offset);
                 }
-                *reinterpret_cast<unsigned*>(&keys[row * kRowStride + 2 * pair])   = kw;
-                *reinterpret_cast<unsigned*>(&values[row * kRowStride + 2 * pair]) = vw;
+                *reinterpret_cast<unsigned*>(&tile[row * kRowStride + 2 * pair]) = kw;
             }
         }
         __syncthreads();
@@ -335,7 +328,7 @@ __global__ void __launch_bounds__(QueryHeads / kKvHeads * 32)
         float score = -INFINITY;
         if (base + lane < end) {
             float dot       = 0.0f;
-            const Pair* row = reinterpret_cast<const Pair*>(&keys[lane * kRowStride]);
+            const Pair* row = reinterpret_cast<const Pair*>(&tile[lane * kRowStride]);
 #pragma unroll 8
             for (int pair = 0; pair < kHeadDim / 2; ++pair) {
                 const float2 k = to_float2(row[pair]);
@@ -360,10 +353,42 @@ __global__ void __launch_bounds__(QueryHeads / kKvHeads * 32)
         running_max = new_max;
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[i] *= correction;
+        __syncthreads();
+        // Stage the tile's values into the same rows.
+        if constexpr (kQuantized) {
+            for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
+                const int row = i / kChunks, c = i % kChunks;
+                const int index             = base + row;
+                unsigned vw[kWordsPerChunk] = {};
+                if (index < end) {
+                    const int p = position_at(blocks, count, tail_begin, index);
+                    decode_value<Storage, Shift>(planes, block_table, kv_head, p, c, vw);
+                }
+                auto* value_words =
+                    reinterpret_cast<unsigned*>(&tile[row * kRowStride + c * kChunk]);
+#pragma unroll
+                for (int w = 0; w < kWordsPerChunk; ++w) { value_words[w] = vw[w]; }
+            }
+        } else {
+            const auto* v_pages = static_cast<const __nv_bfloat16*>(planes.v);
+            for (int i = threadIdx.x; i < kTile * (kHeadDim / 2); i += kThreads) {
+                const int row = i / (kHeadDim / 2), pair = i % (kHeadDim / 2);
+                const int index = base + row;
+                unsigned vw = 0;
+                if (index < end) {
+                    const int p               = position_at(blocks, count, tail_begin, index);
+                    const std::int64_t offset =
+                        plane_offset<kHeadDim, Shift>(block_table, kv_head, p, 2 * pair);
+                    vw = *reinterpret_cast<const unsigned*>(v_pages + offset);
+                }
+                *reinterpret_cast<unsigned*>(&tile[row * kRowStride + 2 * pair]) = vw;
+            }
+        }
+        __syncthreads();
         const int keys_in_tile = min(kTile, end - base);
         for (int j = 0; j < keys_in_tile; ++j) {
             const float p   = __shfl_sync(0xffffffffu, weight, j);
-            const Pair* row = reinterpret_cast<const Pair*>(&values[j * kRowStride + lane * 8]);
+            const Pair* row = reinterpret_cast<const Pair*>(&tile[j * kRowStride + lane * 8]);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float2 v = to_float2(row[i]);

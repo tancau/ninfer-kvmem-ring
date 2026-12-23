@@ -32,6 +32,10 @@ constexpr int kProjection  = kHeads * kHeadDim + kHeadDim;
 constexpr int kThreads     = 512;
 constexpr int kScoreBlocks = 64; // blocks one scoring CTA covers
 constexpr int kMmaTokens   = 128;
+// Queries one MMA scoring CTA covers: 16 queries x 4 heads = four 16-row tiles sharing each
+// staged 64-block key tile (four times fewer pooled-key reads than four queries per CTA).
+constexpr int kMmaQueries  = 16;
+constexpr int kMmaTiles    = kMmaQueries / 4;
 
 // fl32(1e7^(-2i/64)) for i < 32: the text RoPE frequencies of theta 1e7 over 64 rotary dims.
 __device__ __forceinline__ float rope_frequency(int pair) {
@@ -160,7 +164,7 @@ __global__ void __launch_bounds__(kThreads)
     queries[static_cast<std::int64_t>(t) * kHeads * kHeadDim + tid] = row[tid];
 }
 
-// Four queries (sixteen heads) share each key tile. FP32 operands remain public; TF32 high
+// Sixteen queries (sixty-four heads) share each key tile. FP32 operands remain public; TF32 high
 // and residual components are private. Three products omit low*low; qualification checks
 // the resulting selection against the FP64 oracle without reducing stored pooled-key precision.
 __global__ void __launch_bounds__(128)
@@ -168,31 +172,35 @@ __global__ void __launch_bounds__(128)
                         const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
                         int tokens, int capacity) {
     namespace wmma = nvcuda::wmma;
-    __shared__ __align__(32) float q_hi[16 * 8], q_lo[16 * 8];
+    __shared__ __align__(32) float q_hi[kMmaTiles][16 * 8], q_lo[kMmaTiles][16 * 8];
     __shared__ __align__(32) float k_hi[4][16 * 8], k_lo[4][16 * 8];
-    __shared__ __align__(32) float dots[4][16 * 16];
+    __shared__ __align__(32) float dots[4][kMmaTiles][16 * 16];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int t0 = blockIdx.y * 4, b0 = blockIdx.x * 64;
+    const int t0 = blockIdx.y * kMmaQueries, b0 = blockIdx.x * 64;
     const int start = *first;
-    const int blocks = min((start + min(t0 + 4, tokens)) / kBlock, capacity);
+    const int blocks = min((start + min(t0 + kMmaQueries, tokens)) / kBlock, capacity);
     if (blocks <= kTopBlocks || b0 >= blocks) { return; }
 #if defined(NINFER_PRE_SM80_DEVICE)
     // Volta and Turing have no TF32 tensor cores: each lane sums its eight dots of the warp's
     // 16 x 16 tile in FP32 directly, the full product the three TF32 terms approximate.
-    float sum[8] = {};
+    float sum[kMmaTiles][8] = {};
 #else
-    wmma::fragment<wmma::accumulator, 16, 16, 8, float> sum;
-    wmma::fill_fragment(sum, 0.0f);
+    wmma::fragment<wmma::accumulator, 16, 16, 8, float> sum[kMmaTiles];
+#pragma unroll
+    for (int tile = 0; tile < kMmaTiles; ++tile) { wmma::fill_fragment(sum[tile], 0.0f); }
 #endif
 #pragma unroll
     for (int base = 0; base < kHeadDim; base += 8) {
         const int row = tid / 8, d = tid % 8;
-        const int t = t0 + row / kHeads;
-        const bool scored = t < tokens && (start + t + 1) / kBlock > kTopBlocks;
-        const float q = scored ? queries[(static_cast<std::int64_t>(t) * kHeads +
-                                         row % kHeads) * kHeadDim + base + d] : 0.0f;
 #if defined(NINFER_PRE_SM80_DEVICE)
-        q_hi[tid] = q;
+#pragma unroll
+        for (int tile = 0; tile < kMmaTiles; ++tile) {
+            const int t = t0 + tile * 4 + row / kHeads;
+            const bool scored = t < tokens && (start + t + 1) / kBlock > kTopBlocks;
+            q_hi[tile][tid] = scored ? queries[(static_cast<std::int64_t>(t) * kHeads +
+                                                 row % kHeads) * kHeadDim + base + d] : 0.0f;
+            (void)q_lo;
+        }
 #    pragma unroll
         for (int i = lane; i < 16 * 8; i += 32) {
             const int b = b0 + warp * 16 + i / 8;
@@ -201,20 +209,30 @@ __global__ void __launch_bounds__(128)
         }
         __syncthreads();
 #    pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int q_row = lane / 16 + 2 * i, key = lane % 16;
+        for (int tile = 0; tile < kMmaTiles; ++tile) {
 #    pragma unroll
-            for (int dd = 0; dd < 8; ++dd) {
-                sum[i] = fmaf(q_hi[q_row * 8 + dd], k_hi[warp][key * 8 + dd], sum[i]);
+            for (int i = 0; i < 8; ++i) {
+                const int q_row = lane / 16 + 2 * i, key = lane % 16;
+#    pragma unroll
+                for (int dd = 0; dd < 8; ++dd) {
+                    sum[tile][i] = fmaf(q_hi[tile][q_row * 8 + dd],
+                                        k_hi[warp][key * 8 + dd], sum[tile][i]);
+                }
             }
         }
         __syncthreads();
-        (void)q_lo;
         (void)k_lo;
 #else
-        const float high = wmma::__float_to_tf32(q);
-        q_hi[tid] = high;
-        q_lo[tid] = wmma::__float_to_tf32(q - high);
+#pragma unroll
+        for (int tile = 0; tile < kMmaTiles; ++tile) {
+            const int t = t0 + tile * 4 + row / kHeads;
+            const bool scored = t < tokens && (start + t + 1) / kBlock > kTopBlocks;
+            const float q = scored ? queries[(static_cast<std::int64_t>(t) * kHeads +
+                                              row % kHeads) * kHeadDim + base + d] : 0.0f;
+            const float high = wmma::__float_to_tf32(q);
+            q_hi[tile][tid] = high;
+            q_lo[tile][tid] = wmma::__float_to_tf32(q - high);
+        }
 #    pragma unroll
         for (int i = lane; i < 16 * 8; i += 32) {
             const int b = b0 + warp * 16 + i / 8;
@@ -225,38 +243,52 @@ __global__ void __launch_bounds__(128)
             k_lo[warp][i] = wmma::__float_to_tf32(k - kh);
         }
         __syncthreads();
-        wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> ah, al;
         wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::col_major> bh, bl;
-        wmma::load_matrix_sync(ah, q_hi, 8);
-        wmma::load_matrix_sync(al, q_lo, 8);
         wmma::load_matrix_sync(bh, k_hi[warp], 8);
         wmma::load_matrix_sync(bl, k_lo[warp], 8);
-        wmma::mma_sync(sum, ah, bh, sum);
-        wmma::mma_sync(sum, ah, bl, sum);
-        wmma::mma_sync(sum, al, bh, sum);
+#pragma unroll
+        for (int tile = 0; tile < kMmaTiles; ++tile) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> ah, al;
+            wmma::load_matrix_sync(ah, q_hi[tile], 8);
+            wmma::load_matrix_sync(al, q_lo[tile], 8);
+            wmma::mma_sync(sum[tile], ah, bh, sum[tile]);
+            wmma::mma_sync(sum[tile], ah, bl, sum[tile]);
+            wmma::mma_sync(sum[tile], al, bh, sum[tile]);
+        }
         __syncthreads();
 #endif
     }
 #if defined(NINFER_PRE_SM80_DEVICE)
 #    pragma unroll
-    for (int i = 0; i < 8; ++i) { dots[warp][(lane / 16 + 2 * i) * 16 + lane % 16] = sum[i]; }
+    for (int tile = 0; tile < kMmaTiles; ++tile) {
+#    pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dots[warp][tile][(lane / 16 + 2 * i) * 16 + lane % 16] = sum[tile][i];
+        }
+    }
 #else
-    wmma::store_matrix_sync(dots[warp], sum, 16, wmma::mem_row_major);
+#pragma unroll
+    for (int tile = 0; tile < kMmaTiles; ++tile) {
+        wmma::store_matrix_sync(dots[warp][tile], sum[tile], 16, wmma::mem_row_major);
+    }
 #endif
     __syncwarp();
     const int column = lane % 16;
     const int b = b0 + warp * 16 + column;
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int local_t = lane / 16 + 2 * i, t = t0 + local_t;
-        const int visible = min((start + t + 1) / kBlock, capacity);
-        if (t < tokens && visible > kTopBlocks && b < visible) {
-            float score = 0.0f;
+    for (int tile = 0; tile < kMmaTiles; ++tile) {
 #pragma unroll
-            for (int h = 0; h < kHeads; ++h) {
-                score += fmaxf(dots[warp][(local_t * kHeads + h) * 16 + column], 0.0f);
+        for (int i = 0; i < 2; ++i) {
+            const int local_t = lane / 16 + 2 * i, t = t0 + tile * 4 + local_t;
+            const int visible = min((start + t + 1) / kBlock, capacity);
+            if (t < tokens && visible > kTopBlocks && b < visible) {
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < kHeads; ++h) {
+                    score += fmaxf(dots[warp][tile][(local_t * kHeads + h) * 16 + column], 0.0f);
+                }
+                keys_workspace[static_cast<std::int64_t>(t) * capacity + b] = order_key(score);
             }
-            keys_workspace[static_cast<std::int64_t>(t) * capacity + b] = order_key(score);
         }
     }
 }
@@ -532,7 +564,8 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                 static_cast<const __nv_bfloat16*>(weights.query_norm->data), eps,
                 static_cast<float*>(queries.data), rope);
             CUDA_CHECK(cudaGetLastError());
-            qsa_mma_score_kernel<<<dim3((capacity + 63) / 64, (tokens + 3) / 4), 128, 0, stream>>>(
+            qsa_mma_score_kernel<<<dim3((capacity + 63) / 64, (tokens + kMmaQueries - 1) / kMmaQueries),
+                                   128, 0, stream>>>(
                 static_cast<const float*>(queries.data), first, static_cast<const float*>(pooled.data),
                 static_cast<unsigned*>(keys.data), tokens, capacity);
         }
