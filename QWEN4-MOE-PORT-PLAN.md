@@ -1839,3 +1839,59 @@ prompt >64K 仍开启 MTP。
 
 上线：提交并干净重编后恢复生产，验证 8082/8081/8080 全 200、capacity nvfp4 / runtime
 2.01 GiB、媒体缓存后缀命中 916 与看板实时刷新。
+
+## 第四轮阶段 32：Qwen4-35B-A3B DFlash2 核查、转换与原型评估（2026-12-23，opt-in 保留）
+
+背景：确认 HuggingFace 已有 Qwen4-35B-A3B DFlash2 草稿头后，推进 NInfer 实际接入评估。
+公开资产：`RadixArk/Qwen4-35B-A3B-Dflash2`（Apache-2.0，BF16 safetensors 790,326,352 B，
+81 tensors，5 层 causal sliding-2048 GQA 16q/2kv/head_dim128，target taps 19/23/27/31/35，
+mask 248077，block 8，selector rank256/top16，conv kernel2/group16）；`dymoo/...` 另有
+`hc_mean`/`attn_mix` 变体；`mxxm-t/...-GGUF` 单文件 431,124,544 B（linears Q8_0），但其
+selector codebooks 同为 Q8_0，现有 selector op 不支持，故采用官方 safetensors 路线。
+
+转换：将 `attach_dflash2.py` 从 424152b5 升级为 3255f5b7 版本（支持 `--safetensors`、
+`--matrix-format q8_0`、`--target-feature attention_read`，并在 `qwen3_5.draft_config`
+允许 causal/target_feature 与 SGLang 配置校验）：
+`full.ninfer` + RadixArk `model.safetensors` → `full-dflash2.ninfer`
+（16,935,833,856 B，artifact id `523d378a02084e3d900811aa76cc72bb`，base 与 81 个
+dflash2 对象校验通过）；dflash2 组件使用 Q8_0 投影 + BF16 norms/codebooks/conv bases，
+并在 C: 生成 `expert-profile-dflash2.bin`（旧 profile 按 artifact_id 校验，必须重生成）。
+生产 C: 原 `full.ninfer` 保持不变。
+
+实现（全部在 `infer-qwen4-moe/backends/ninfer`）：
+- Qwen4Exp 接入 `dflash2`：`config` 支持 16q/2kv 几何与 `causal`/`target_feature`；
+  `model` 绑定 81 个对象与 `dflash2/final_hidden` head use；`executor` 采集第
+  19/23/27/31/35 层 HC stack 的下一层 attention read（`attention_read`，cast BF16），
+  维护 5 层×2048 环（每序列 40 MiB）、proposal/context CUDA Graph、verify/commit/ring
+  snapshot 与 restore；`qwen4_exp_core` 允许 `--spec dflash2 --draft-tokens 1..7`、
+  `--draft-min-p`、`--lookup-ngram`，统计 backend 正确标为 `dflash2`。
+- Ops：Qwen4Exp `DFlash2Drafter`（masked block、dynamic grouped conv、BF16/Q4 selector
+  codebook 与 confidence、candidate_topk）；`sliding_window_attention` 新增
+  `SlidingWindowMask::Causal` 与 16q/2kv 注册（保留本 fork 的 `min_positions`、量化环
+  shadow 路径）；`kv_cache_append_prefix` 支持 2/4/8 KV heads；`hyper_connection_stream_mean`
+  泛化到 2048/2560；`candidate_selector_path` BF16 Tensor 重载支持 `confidence`。
+- 长上下文沿用阶段 31 的 `kDraftMaxPrompt=65536` 对 MTP/DFlash2 一律关闭草稿；实测
+  DFlash2 在 102K 开启草稿（TEXT）prefill +1.2%、decode 37.5→**27.9 tok/s**（仅接受 15/40），
+  已否决长上下文开启。
+
+A/B（8092，nvfp4、host1536、chunk256、并发 1；C: `full-dflash2.ninfer` + 对应 profile）：
+- 4 drafts + `--draft-min-p 0.7` + `--lookup-ngram 8`：count 稳态 **109.5 tok/s**
+  （MTP 基线 102.7，**+6.7%**），prose 稳态 **74.5 tok/s**（基线 70.0，**+6.5%**），
+  greedy 输出 SHA-256 与 MTP 相同（count/prose 均一致）。
+- 参数扫描：7 drafts + floor 0：count 109.4、prose 稳态 **49.0**（验证宽度大、接受率低），
+  否决；4 drafts + floor 0：prose **63.4**；floor 0.5：prose **71.8**；floor 0.7 最优。
+- 启动/内存：启动约 19.7s；state 1010 MiB、workspace 1023 MiB、expert cache 3400 MiB
+  （MTP 基线 state 1094 / workspace 960 / cache 3848 MiB），runtime 约 1.99 GiB。
+- 102K 长上下文（草稿关闭）：TEXT 101,870 预填 **67.51s / 1509 tok/s**、decode
+  **37.5 tok/s**、marker `BLUE-FALCON-7391` 正确；MEDIA 102,775 预填 **68.69s / 1496 tok/s**、
+  decode **45.7 tok/s**、marker+红圈答案正确（阶段31：67.33s/1513、36.8；68.40s/1491、46.3），
+  与 MTP 基线持平（噪声内）。
+
+质量门（8092 DFlash2 4 drafts/floor0.7/lookup8，nvfp4 生产同配，单引擎）：GSM8K
+**98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、HumanEval-30 **30/30**，
+与阶段 31 逐题一致，质量不降。媒体短图 DFlash2 输出 `Red` 正常。
+
+结论：DFlash2 改动保留为 opt-in 能力（`--spec dflash2` + `full-dflash2.ninfer` +
+`expert-profile-dflash2.bin`）；生产默认仍使用阶段 31 的 `--spec mtp` 与原名 `full.ninfer`
+（长上下文/TTFT/缓存兼容优先），未切换生产启动参数。提交并干净重编后恢复生产，验证
+8082/8081/8080 全 200、capacity nvfp4 / runtime 2.01 GiB、看板与媒体后缀链路正常。

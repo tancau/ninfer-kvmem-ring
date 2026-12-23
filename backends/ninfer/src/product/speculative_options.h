@@ -59,8 +59,10 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     }
     if (!std::isfinite(options.draft_min_p) || options.draft_min_p < 0 ||
         options.draft_min_p > 1 ||
-        (options.draft_min_p != 0 && options.backend != SpeculativeBackend::Mtp)) {
-        throw std::invalid_argument("--draft-min-p requires --spec mtp and a finite value in [0,1]");
+        (options.draft_min_p != 0 && options.backend != SpeculativeBackend::Mtp &&
+         options.backend != SpeculativeBackend::DFlash2)) {
+        throw std::invalid_argument(
+            "--draft-min-p requires --spec mtp or dflash2 and a finite value in [0,1]");
     }
     if (options.ngram_archive_bytes != 0 &&
         (options.ngram_draft_tokens == 0 || options.ngram_session_bytes < (1ULL << 20) ||

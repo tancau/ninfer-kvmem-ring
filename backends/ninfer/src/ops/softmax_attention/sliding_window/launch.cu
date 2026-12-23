@@ -11,18 +11,29 @@
 namespace ninfer::ops::detail {
 namespace {
 
-template <int Tokens, class Launch>
-void dispatch_token_case(Launch&& launch) {
-    constexpr int Warps = (Tokens + 3) / 4;
-    launch.template operator()<Tokens, Warps>();
+using NarrowHeads = ContextQueryHeads<16, 2>;
+
+// One warp holds 16 query rows (Group rows a token); the query rows of a KV head fill at most 64.
+template <class G, int Tokens>
+constexpr int warps_for() {
+    return (Tokens * G::kGroup + 15) / 16;
 }
 
-template <class Launch>
+template <class G, int Tokens, class Launch>
+void dispatch_token_case(Launch&& launch) {
+    if constexpr (Tokens * G::kGroup <= 64) {
+        launch.template operator()<G, Tokens, warps_for<G, Tokens>()>();
+    } else {
+        throw std::invalid_argument("sliding_window_attention: unsupported T for these heads");
+    }
+}
+
+template <class G, class Launch>
 void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
     switch (tokens) {
 #define NINFER_SLIDING_WINDOW_ATTENTION_TOKEN_CASE(TOKENS)                                         \
     case TOKENS:                                                                                   \
-        dispatch_token_case<TOKENS>(launch);                                                       \
+        dispatch_token_case<G, TOKENS>(launch);                                                    \
         return
         NINFER_SLIDING_WINDOW_ATTENTION_TOKEN_CASE(1);
         NINFER_SLIDING_WINDOW_ATTENTION_TOKEN_CASE(2);
@@ -48,16 +59,31 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 
 } // namespace
 
-SlidingWindowAttentionPlan
-sliding_window_attention_resolve_plan(std::uint32_t window, std::int32_t tokens, std::int32_t batch,
-                                      SlidingWindowAttentionExecutionEnvelope envelope) {
+bool sliding_window_attention_heads_registered(AttentionHeadGeometry geometry) {
+    return (geometry.query_heads == 32 && geometry.kv_heads == 8) ||
+           (geometry.query_heads == 16 && geometry.kv_heads == 2);
+}
+
+std::int32_t sliding_window_attention_max_tokens(AttentionHeadGeometry geometry) {
+    return geometry.kv_heads == 2 ? 8 : 16;
+}
+
+SlidingWindowAttentionPlan sliding_window_attention_resolve_plan(
+    AttentionHeadGeometry geometry, std::uint32_t window, SlidingWindowMask mask,
+    std::int32_t tokens, std::int32_t batch, SlidingWindowAttentionExecutionEnvelope envelope) {
     if (window != 2048 && window != 4096 && window != 8192) {
         throw std::invalid_argument("sliding_window_attention plan: unsupported window");
     }
-    if (tokens < 1 || tokens > 16 || batch < 1 || batch > 8) {
-        throw std::invalid_argument(
-            "sliding_window_attention plan: T must be 1..16 and B must be 1..8");
+    if (!sliding_window_attention_heads_registered(geometry)) {
+        throw std::invalid_argument("sliding_window_attention plan: unsupported heads");
     }
+    if (tokens < 1 || tokens > sliding_window_attention_max_tokens(geometry) || batch < 1 ||
+        batch > 8) {
+        throw std::invalid_argument(
+            "sliding_window_attention plan: T must be 1..16 (1..8 at 16x2 heads), B 1..8");
+    }
+    const bool narrow = geometry.kv_heads == 2;
+    const int group   = geometry.query_heads / geometry.kv_heads;
     if (envelope.min_context > envelope.max_context) {
         throw std::invalid_argument("sliding_window_attention plan: invalid envelope");
     }
@@ -70,7 +96,10 @@ sliding_window_attention_resolve_plan(std::uint32_t window, std::int32_t tokens,
     const std::uint32_t context_rows = std::min(envelope.max_context, window - 1u);
     const std::int32_t context_tiles = (context_rows + key_block - 1u) / key_block;
     int split_limit                  = 32;
-    if (window == 2048) {
+    if (narrow) {
+        // Two KV heads give two CTAs a split: more splits keep the SMs busy.
+        split_limit = batch <= 2 ? 32 : batch <= 4 ? 16 : 8;
+    } else if (window == 2048) {
         if (tokens <= 4) {
             split_limit = batch <= 2 ? 32 : batch <= 6 ? 16 : 8;
         } else if (tokens <= 8) {
@@ -87,13 +116,16 @@ sliding_window_attention_resolve_plan(std::uint32_t window, std::int32_t tokens,
     return {
         .route =
             direct ? SlidingWindowAttentionRoute::Direct : SlidingWindowAttentionRoute::SplitKv,
+        .query_heads    = geometry.query_heads,
+        .kv_heads       = geometry.kv_heads,
         .tokens         = tokens,
-        .warps          = (tokens + 3) / 4,
+        .warps          = (tokens * group + 15) / 16,
         .key_block      = key_block,
         .reduce_warps   = reduce_warps,
         .split_capacity = direct ? 1 : std::min(split_limit, std::max(1, context_tiles)),
         .max_context    = static_cast<std::int32_t>(envelope.max_context),
         .window         = static_cast<std::int32_t>(window),
+        .causal         = mask == SlidingWindowMask::Causal,
     };
 }
 
@@ -124,83 +156,87 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
     const std::int32_t* min_positions_data =
         min_positions.data != nullptr ? static_cast<const std::int32_t*>(min_positions.data)
                                       : nullptr;
-    dispatch_tokens(q.ne[2], [&]<int Tokens, int Warps>() {
-        constexpr int KeyBlock = 32;
-        constexpr std::size_t SmemBytes =
-            2u * KeyBlock * kContextQueryHeadDim * sizeof(__nv_bfloat16);
-        if (plan.warps != Warps)
-            throw std::invalid_argument("sliding_window_attention: inconsistent query layout");
-        // Window determines visibility and ring addressing, not the MMA storage layout.
-        const auto partial = [&]<bool Direct>() {
-            const dim3 grid(kContextQueryKVHeads, Direct ? 1 : plan.split_capacity, q.ne[3]);
+    const auto launch_heads = [&]<class G>() {
+        dispatch_tokens<G>(q.ne[2], [&]<class GT, int Tokens, int Warps>() {
+            constexpr int KeyBlock = 32;
+            constexpr std::size_t SmemBytes =
+                2u * KeyBlock * kContextQueryHeadDim * sizeof(__nv_bfloat16);
+            if (plan.warps != Warps)
+                throw std::invalid_argument("sliding_window_attention: inconsistent query layout");
+            // Window determines visibility and ring addressing, not the MMA storage layout.
+            const auto partial = [&]<bool Direct>() {
+                const dim3 grid(GT::kKV, Direct ? 1 : plan.split_capacity, q.ne[3]);
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(grid), dim3(Warps * 32), SmemBytes, stream},
+                    sliding_window_attention_split_partial_kernel<GT, Tokens, Warps, KeyBlock,
+                                                                  Direct>,
+                    static_cast<const __nv_bfloat16*>(q.data),
+                    static_cast<const __nv_bfloat16*>(query_k.data),
+                    static_cast<const __nv_bfloat16*>(query_v.data),
+                    static_cast<const std::int32_t*>(positions.data),
+                    static_cast<const std::int32_t*>(valid_columns.data),
+                    static_cast<const std::int32_t*>(lanes.data), min_positions_data,
+                    static_cast<const __nv_bfloat16*>(context.k.data),
+                    static_cast<const __nv_bfloat16*>(context.v.data),
+                    static_cast<int>(context.padded_capacity), plan.window - 1, plan.causal,
+                    plan.max_context, 1, scale, static_cast<float*>(partial_acc.data),
+                    static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
+                    static_cast<__nv_bfloat16*>(out.data)));
+                CUDA_CHECK(cudaGetLastError());
+            };
+            if (direct) {
+                partial.template operator()<true>();
+                return;
+            }
+
+            const dim3 partial_grid(GT::kKV, plan.split_capacity, q.ne[3]);
             CUDA_CHECK(pdl::launch_consumer(
-                {dim3(grid), dim3(Warps * 32), SmemBytes, stream},
-                sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, Direct>,
+                {dim3(partial_grid), dim3(Warps * 32), SmemBytes, stream},
+                sliding_window_attention_split_partial_kernel<GT, Tokens, Warps, KeyBlock, false>,
                 static_cast<const __nv_bfloat16*>(q.data),
                 static_cast<const __nv_bfloat16*>(query_k.data),
                 static_cast<const __nv_bfloat16*>(query_v.data),
                 static_cast<const std::int32_t*>(positions.data),
                 static_cast<const std::int32_t*>(valid_columns.data),
-                static_cast<const std::int32_t*>(lanes.data),
-                min_positions_data,
+                static_cast<const std::int32_t*>(lanes.data), min_positions_data,
                 static_cast<const __nv_bfloat16*>(context.k.data),
                 static_cast<const __nv_bfloat16*>(context.v.data),
-                static_cast<int>(context.padded_capacity), plan.window - 1, plan.max_context, 1,
-                scale, static_cast<float*>(partial_acc.data),
-                static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-                static_cast<__nv_bfloat16*>(out.data)));
+                static_cast<int>(context.padded_capacity), plan.window - 1, plan.causal,
+                plan.max_context, plan.split_capacity, scale,
+                static_cast<float*>(partial_acc.data), static_cast<float*>(partial_m.data),
+                static_cast<float*>(partial_l.data), static_cast<__nv_bfloat16*>(out.data)));
             CUDA_CHECK(cudaGetLastError());
-        };
-        if (direct) {
-            partial.template operator()<true>();
-            return;
-        }
 
-        const dim3 partial_grid(kContextQueryKVHeads, plan.split_capacity, q.ne[3]);
-        CUDA_CHECK(pdl::launch_consumer(
-            {dim3(partial_grid), dim3(Warps * 32), SmemBytes, stream},
-            sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, false>,
-            static_cast<const __nv_bfloat16*>(q.data),
-            static_cast<const __nv_bfloat16*>(query_k.data),
-            static_cast<const __nv_bfloat16*>(query_v.data),
-            static_cast<const std::int32_t*>(positions.data),
-            static_cast<const std::int32_t*>(valid_columns.data),
-            static_cast<const std::int32_t*>(lanes.data),
-            min_positions_data,
-            static_cast<const __nv_bfloat16*>(context.k.data),
-            static_cast<const __nv_bfloat16*>(context.v.data),
-            static_cast<int>(context.padded_capacity), plan.window - 1, plan.max_context,
-            plan.split_capacity, scale, static_cast<float*>(partial_acc.data),
-            static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
-            static_cast<__nv_bfloat16*>(out.data)));
-        CUDA_CHECK(cudaGetLastError());
-
-        // Honour plan.reduce_warps rather than hardcoding one warp. The planner sets four for
-        // window 2048 and validate_plan() checks it, but the launch used to ignore it, so the
-        // tuned route was never executed and the bench printed reduce_warps=4 for a run that used
-        // one. ReduceWarps is a template parameter, so the runtime value is dispatched here.
-        const auto launch_reduce = [&]<int ReduceWarps>() {
-            constexpr int ReduceRows = kContextQueryQHeads * Tokens;
-            const dim3 reduce_grid((ReduceRows + ReduceWarps - 1) / ReduceWarps, 1, q.ne[3]);
-            CUDA_CHECK(pdl::launch_consumer(
-                {dim3(reduce_grid), dim3(ReduceWarps * 32), 0, stream},
-                sliding_window_attention_reduce_kernel<Tokens, KeyBlock, ReduceWarps>,
-                static_cast<const float*>(partial_acc.data),
-                static_cast<const float*>(partial_m.data),
-                static_cast<const float*>(partial_l.data),
-                static_cast<const std::int32_t*>(positions.data),
-                static_cast<const std::int32_t*>(valid_columns.data),
-                min_positions_data,
-                plan.window - 1,
-                plan.max_context, plan.split_capacity, static_cast<__nv_bfloat16*>(out.data)));
-        };
-        if (plan.reduce_warps == 4) {
-            launch_reduce.template operator()<4>();
-        } else {
-            launch_reduce.template operator()<1>();
-        }
-        CUDA_CHECK(cudaGetLastError());
-    });
+            // ReduceWarps is a template parameter, so the runtime value is dispatched here.
+            const auto launch_reduce = [&]<int ReduceWarps>() {
+                constexpr int ReduceRows = GT::kQ * Tokens;
+                const dim3 reduce_grid((ReduceRows + ReduceWarps - 1) / ReduceWarps, 1, q.ne[3]);
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(reduce_grid), dim3(ReduceWarps * 32), 0, stream},
+                    sliding_window_attention_reduce_kernel<GT, Tokens, KeyBlock, ReduceWarps>,
+                    static_cast<const float*>(partial_acc.data),
+                    static_cast<const float*>(partial_m.data),
+                    static_cast<const float*>(partial_l.data),
+                    static_cast<const std::int32_t*>(positions.data),
+                    static_cast<const std::int32_t*>(valid_columns.data), min_positions_data,
+                    plan.window - 1, plan.max_context, plan.split_capacity,
+                    static_cast<__nv_bfloat16*>(out.data)));
+            };
+            if (plan.reduce_warps == 4) {
+                launch_reduce.template operator()<4>();
+            } else {
+                launch_reduce.template operator()<1>();
+            }
+            CUDA_CHECK(cudaGetLastError());
+        });
+    };
+    if (plan.kv_heads == 2) {
+        launch_heads.template operator()<NarrowHeads>();
+    } else if (plan.kv_heads == 8) {
+        launch_heads.template operator()<ContextQueryWide>();
+    } else {
+        throw std::invalid_argument("sliding_window_attention: unsupported plan heads");
+    }
 }
 
 __global__ void dequant_cyclic_i8_kernel(const std::int8_t* __restrict__ k,

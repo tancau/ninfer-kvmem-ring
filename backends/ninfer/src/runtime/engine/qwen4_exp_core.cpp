@@ -56,7 +56,7 @@ namespace {
 // Prompt chunks in one prefill step while other requests decode (see prefill_step).
 constexpr std::uint32_t kPeerSpanChunks = 2;
 // Prompts above this length run without MTP drafting: at long context each draft pass costs more
-// than the accepted tokens save, in prompt catch-up as well as decode.
+// than the accepted tokens save, in prompt catch-up as well as decode. DFlash2 shares the cutoff.
 constexpr std::size_t kDraftMaxPrompt = 65536;
 
 using Clock = std::chrono::steady_clock;
@@ -172,20 +172,30 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             "Qwen3.8-Flash-Next runs its Vision tower resident on the device only");
     }
     const SpeculativeOptions& speculative = options.speculative;
-    if (speculative.backend == SpeculativeBackend::DFlash ||
-        speculative.backend == SpeculativeBackend::DFlash2) {
-        throw std::invalid_argument(
-            "Qwen3.8-Flash-Next drafts with its MTP block only (--spec mtp)");
+    if (speculative.backend == SpeculativeBackend::DFlash) {
+        throw std::invalid_argument("Qwen3.8-Flash-Next drafts with its MTP block (--spec mtp) "
+                                    "or its DFlash2 drafter (--spec dflash2)");
     }
-    const bool mtp = speculative.backend == SpeculativeBackend::Mtp;
+    const bool mtp     = speculative.backend == SpeculativeBackend::Mtp;
+    const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
+    const bool drafts  = mtp || dflash2;
     if (!std::isfinite(speculative.draft_min_p) || speculative.draft_min_p < 0 ||
-        speculative.draft_min_p > 1 || (!mtp && speculative.draft_min_p != 0)) {
-        throw std::invalid_argument("--draft-min-p requires --spec mtp and a finite value in [0,1]");
+        speculative.draft_min_p > 1 || (!drafts && speculative.draft_min_p != 0)) {
+        throw std::invalid_argument(
+            "--draft-min-p requires --spec mtp or dflash2 and a finite value in [0,1]");
     }
-    if (mtp && (speculative.draft_tokens == 0 || speculative.draft_tokens > 15)) {
-        throw std::invalid_argument("--spec mtp requires --draft-tokens in [1,15]");
+    if (drafts && (speculative.draft_tokens == 0 || speculative.draft_tokens > 15)) {
+        throw std::invalid_argument("--spec mtp and --spec dflash2 require --draft-tokens in "
+                                    "[1,15]");
     }
-    if (!mtp && speculative.ngram_draft_tokens != 0) {
+    // The drafter predicts a block of eight positions, the last token and seven masks: incoai's
+    // drafter was trained on such blocks (its config's block_size), and a wider round verifies
+    // more than eight columns on a slower route.
+    if (dflash2 && speculative.draft_tokens > 7) {
+        throw std::invalid_argument("--spec dflash2 drafts 1 to 7 tokens a round: the drafter "
+                                    "predicts blocks of 8 positions");
+    }
+    if (!drafts && speculative.ngram_draft_tokens != 0) {
         throw std::invalid_argument("n-gram copy proposals are not available for "
                                     "Qwen3.8-Flash-Next");
     }
@@ -194,8 +204,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("Qwen3.8-Flash-Next's MTP drafting has no "
                                     "--mtp-attention-window, --lm-head-draft or n-gram archive");
     }
-    if (speculative.lookup_ngram != 0 && !mtp) {
-        throw std::invalid_argument("--lookup-ngram requires --spec mtp");
+    if (speculative.lookup_ngram != 0 && !drafts) {
+        throw std::invalid_argument("--lookup-ngram requires --spec mtp or dflash2");
     }
     if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !mtp) {
         throw std::invalid_argument("--adaptive-mtp requires --spec mtp");
@@ -278,6 +288,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.experts      = options.expert_residency;
     load.vision       = options.enable_vision;
     load.mtp          = mtp;
+    load.dflash2      = dflash2;
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = models::qwen4_exp::load_model(reader, load, device, &options.startup_observer);
     device.synchronize();
@@ -308,7 +319,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     models::qwen4_exp::ExecutorOptions executor;
     executor.max_context     = options.max_context;
     executor.sequences       = options.max_concurrency;
-    executor.draft_tokens    = mtp ? speculative.draft_tokens : 0;
+    executor.draft_tokens    = drafts ? speculative.draft_tokens : 0;
+    executor.dflash2         = dflash2;
     executor.draft_min_p     = speculative.draft_min_p;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
     // reaches every rotation this model makes (sparse attention, its indexer, the MTP block);
@@ -398,14 +410,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                            "Qwen3.8-Flash-Next: the CPU computes missing experts (%s; %s)",
                            cpu.c_str(), share.c_str());
     }
-    if (mtp) {
+    if (drafts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: MTP speculative decoding, %u drafts a round",
-                           speculative.draft_tokens);
+                           "Qwen3.8-Flash-Next: %s speculative decoding, %u drafts a round",
+                           dflash2 ? "DFlash2" : "MTP", speculative.draft_tokens);
         if (speculative.ngram_draft_tokens != 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                               "Qwen3.8-Flash-Next drafts with its MTP block only; n-gram copy "
-                               "proposals (--ngram-draft-tokens) are not available for it");
+                               "Qwen3.8-Flash-Next drafts with its %s only; n-gram copy "
+                               "proposals (--ngram-draft-tokens) are not available for it",
+                               dflash2 ? "DFlash2 drafter" : "MTP block");
         }
     }
     if (executor.rope_yarn.active()) {
@@ -1045,8 +1058,9 @@ struct Qwen4ExpCore::Impl {
     // ---- The context cache's store ------------------------------------------------------------
 
     // The disk tier's directory for this model and execution profile: an image holds the KV in its
-    // storage format and the MTP block's state only when the block runs. Verify width changes
-    // reductions; disabling PLE changes every layer's recurrent/KV state. Each needs its own store.
+    // storage format and the drafter's state (the MTP block's, or the DFlash2 ring lane's) only
+    // when it runs. Verify width changes reductions; disabling PLE changes every layer's
+    // recurrent/KV state. Each needs its own store.
     [[nodiscard]] std::string profile_name(const EngineOptions& options) const {
         std::string id;
         for (const std::byte b : instance.model->info().artifact_id) {
@@ -1055,17 +1069,18 @@ struct Qwen4ExpCore::Impl {
             id += hex;
         }
         return "qwen4_exp-image1-" + id + "-kv" +
-               std::to_string(static_cast<int>(options.kv_cache)) + "-drafts" +
-               std::to_string(drafts) + "-draft-min-p" +
-               std::to_string(std::bit_cast<std::uint32_t>(options.speculative.draft_min_p)) + "-ngram" +
-               std::to_string(options.ngram_table.disabled ? 0 : 1) + "-experts-" +
+               std::to_string(static_cast<int>(options.kv_cache)) +
+               (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
+               "-drafts" + std::to_string(drafts) + "-draft-min-p" +
+               std::to_string(std::bit_cast<std::uint32_t>(options.speculative.draft_min_p)) +
+               "-ngram" + std::to_string(options.ngram_table.disabled ? 0 : 1) + "-experts-" +
                instance.executor->expert_execution_profile();
     }
 
     struct FileHeader {
         char magic[8]                = {'N', 'F', 'N', 'X', 'I', 'M', 'G', '1'};
         std::uint32_t position       = 0;
-        std::uint32_t mtp_follows    = 0;
+        std::uint32_t drafter_follows = 0;
         std::uint32_t context_tokens = 0;
         std::uint32_t prompt_tokens  = 0;
         std::uint32_t path           = 0;
@@ -1134,9 +1149,9 @@ struct Qwen4ExpCore::Impl {
             const std::uint64_t bytes    = is_media ? media_header.bytes : text_header.bytes;
             if (bytes != instance.executor->image_bytes(position)) { continue; }
             Stored image;
-            image.header.position    = position;
-            image.header.mtp_follows =
-                (is_media ? media_header.mtp_follows : text_header.mtp_follows) != 0;
+            image.header.position = position;
+            image.header.drafter_follows =
+                (is_media ? media_header.mtp_follows : text_header.drafter_follows) != 0;
             const std::uint32_t context_tokens =
                 is_media ? media_header.context_tokens : text_header.context_tokens;
             const std::uint32_t prompt_tokens =
@@ -1168,7 +1183,7 @@ struct Qwen4ExpCore::Impl {
         std::pair<std::size_t, std::uint32_t> best{0, 0};
         for (std::size_t i = 0; i < stored.size(); ++i) {
             if (stored[i].pages.empty() && !disk_restore) { continue; }
-            if (drafting && !stored[i].header.mtp_follows) { continue; }
+            if (drafting && !stored[i].header.drafter_follows) { continue; }
             const std::uint32_t length = prefix_reuse(stored[i].tokens, prompt, whole);
             if (length <= best.second) { continue; }
             if (stored[i].media_key != prefix_media_key(prompt_data, length)) { continue; }
@@ -1219,7 +1234,7 @@ struct Qwen4ExpCore::Impl {
             if (media) {
                 MediaFileHeader header;
                 header.position       = image.header.position;
-                header.mtp_follows    = image.header.mtp_follows ? 1 : 0;
+                header.mtp_follows    = image.header.drafter_follows ? 1 : 0;
                 header.context_tokens = context_tokens;
                 header.prompt_tokens  = prompt_tokens;
                 header.path           = static_cast<std::uint32_t>(image.path);
@@ -1228,12 +1243,12 @@ struct Qwen4ExpCore::Impl {
                 file.write(reinterpret_cast<const char*>(&header), sizeof(header));
             } else {
                 FileHeader header;
-                header.position       = image.header.position;
-                header.mtp_follows    = image.header.mtp_follows ? 1 : 0;
-                header.context_tokens = context_tokens;
-                header.prompt_tokens  = prompt_tokens;
-                header.path           = static_cast<std::uint32_t>(image.path);
-                header.bytes          = image.bytes;
+                header.position        = image.header.position;
+                header.drafter_follows = image.header.drafter_follows ? 1 : 0;
+                header.context_tokens  = context_tokens;
+                header.prompt_tokens   = prompt_tokens;
+                header.path            = static_cast<std::uint32_t>(image.path);
+                header.bytes           = image.bytes;
                 file.write(reinterpret_cast<const char*>(&header), sizeof(header));
             }
             file.write(reinterpret_cast<const char*>(image.header.context.previous.data()),
@@ -1498,6 +1513,14 @@ struct Qwen4ExpCore::Impl {
         return drafts > 0 && r.options.execution.speculative_drafting;
     }
 
+    // Prompts past kDraftMaxPrompt run without drafting: at long context each draft pass
+    // (MTP or DFlash2) costs more than its accepted tokens save. The DFlash2 verify at 102K
+    // measured 27.9 tok/s against 37.5 without drafts, and its feature capture added ~1.2% to
+    // prefill; MTP was rejected at the same cutoff in stage 31.
+    [[nodiscard]] bool draft_cutoff(std::size_t prompt_n) const noexcept {
+        return prompt_n > kDraftMaxPrompt;
+    }
+
     // A request that does not draft runs its prompt without the MTP block, whose catch-up over
     // each prompt step it would never use; its sequence's snapshots and images carry no MTP state.
     void skip_drafter(const Request& r) {
@@ -1527,12 +1550,12 @@ struct Qwen4ExpCore::Impl {
             // A drafting request resumes only from a state its MTP block followed: a read's
             // prompt passes skip the block (stop_drafting). Media prompts above the MTP limit do
             // not draft, so they may resume states without MTP state.
-            const bool drafting = drafts_for(r) && prompt_n <= kDraftMaxPrompt;
+            const bool drafting = drafts_for(r) && !draft_cutoff(prompt_n);
             const bool whole             = r.branches != nullptr;
             const std::uint32_t live     = drafting && !executor.can_draft(s)
                                                ? 0
                                                : prefix_reuse(slot.fed, r.prompt_tokens, whole);
-            const std::uint32_t anchored = drafting && !slot.snapshot.mtp_follows
+            const std::uint32_t anchored = drafting && !slot.snapshot.drafter_follows
                                                ? 0
                                                : prefix_reuse(slot.anchor, r.prompt_tokens, whole);
             const auto [image, from_store] =
@@ -1576,11 +1599,13 @@ struct Qwen4ExpCore::Impl {
         // first suffix chunk.
         r.media_staged = r.media && reused > 0 && media_prefix_complete(prompt_data, reused);
         skip_drafter(r);
-        if (prompt_n > kDraftMaxPrompt && drafts_for(r)) {
+        if (draft_cutoff(prompt_n) && drafts_for(r)) {
             instance.executor->stop_drafting(s);
         }
         if (drafts_for(r)) {
-            r.speculative.backend      = SpeculativeBackend::Mtp;
+            r.speculative.backend =
+                instance.executor->options().dflash2 ? SpeculativeBackend::DFlash2
+                                                     : SpeculativeBackend::Mtp;
             r.speculative.enabled      = true;
             r.speculative.draft_window = drafts;
             r.speculative.accepted_per_position.assign(drafts, 0);
@@ -1968,7 +1993,7 @@ struct Qwen4ExpCore::Impl {
         // A prompt admitted with nothing to resume may find a prefix another request stored while
         // it waited (the shared state of reads that arrived together): start there.
         if (reuse_prefixes && r.reusable && r.prefilled == 0) {
-            const bool drafting = drafts_for(r) && prompt_n <= kDraftMaxPrompt;
+            const bool drafting = drafts_for(r) && !draft_cutoff(prompt_n);
             const auto [image, from_store] =
                 find_stored(r.prompt_tokens, drafting, r.branches != nullptr, prompt_data);
             if (from_store > 0) {
@@ -1984,7 +2009,7 @@ struct Qwen4ExpCore::Impl {
                         r.media && media_prefix_complete(prompt_data, from_store);
                     instance.executor->set_rope_delta(r.slot, prompt_data.rope_delta);
                     skip_drafter(r);
-                    if (prompt_n > kDraftMaxPrompt && drafts_for(r)) {
+                    if (draft_cutoff(prompt_n) && drafts_for(r)) {
                         instance.executor->stop_drafting(r.slot);
                     }
                     std::lock_guard lock(stats_mutex);

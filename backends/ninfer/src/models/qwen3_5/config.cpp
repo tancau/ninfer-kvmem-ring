@@ -1,6 +1,7 @@
 #include "models/qwen3_5/config.h"
 
 #include "artifact/schema.h"
+#include "models/qwen3_5/draft_config.h"
 #include "ninfer/ops/speculative_round.h"
 
 #include <algorithm>
@@ -209,7 +210,7 @@ VisionConfig vision(const Json& value) {
     return out;
 }
 
-DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
+DraftConfig draft(const Json& value, const DraftTarget& target, bool dflash2) {
     require_members(value,
                     {"architectures", "model_type", "intermediate_size", "num_attention_heads",
                      "num_key_value_heads", "head_dim", "num_hidden_layers",
@@ -292,7 +293,8 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
                          "selector_rank", "selector_top_k"},
                         {"block_size", "draft_block_causal", "selected_prefix_code_bridge",
-                         "selected_prefix_last_write_refine", "code_bridge_second_pass"},
+                         "selected_prefix_last_write_refine", "code_bridge_second_pass", "causal",
+                         "target_feature"},
                         "DFlash2 config");
     } else {
         require_members(config, {"target_layer_ids", "mask_token_id"},
@@ -320,6 +322,26 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
         DFlash2Config extra{
             dimension(config, "conv_kernel_size"), dimension(config, "conv_group_size"),
             dimension(config, "selector_rank"), dimension(config, "selector_top_k")};
+        if (config.contains("causal")) {
+            if (!config.at("causal").is_boolean() || !config.at("causal").get<bool>()) {
+                throw ArtifactError("DFlash2 causal must be true when present");
+            }
+            if (out.full_layer_count() != 0) {
+                throw ArtifactError("a causal DFlash2 drafter has sliding-window layers only");
+            }
+            extra.causal = true;
+        }
+        if (config.contains("target_feature")) {
+            const auto& feature = config.at("target_feature");
+            if (!feature.is_string() || (feature.get<std::string>() != "stream_mean" &&
+                                         feature.get<std::string>() != "attention_read")) {
+                throw ArtifactError(
+                    "DFlash2 target_feature must be stream_mean or attention_read");
+            }
+            if (feature.get<std::string>() == "attention_read") {
+                extra.feature = DFlash2Config::Feature::AttentionRead;
+            }
+        }
         if (target.hidden_size % extra.conv_group_size) {
             throw ArtifactError("DFlash2 conv group does not divide hidden width");
         }
@@ -329,6 +351,10 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
 }
 
 } // namespace
+
+DraftConfig parse_draft_config(const Json& value, const DraftTarget& target, bool dflash2) {
+    return draft(value, target, dflash2);
+}
 
 VisionConfig parse_vision_config(const artifact::Directory& directory) {
     return vision(directory.component("vision").config);
@@ -401,7 +427,9 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         if (options.speculative == SpeculativeBackend::DFlash ||
             options.speculative == SpeculativeBackend::DFlash2) {
             out.draft = draft(companion(directory, options.speculative_component()).config,
-                              out.text, options.speculative == SpeculativeBackend::DFlash2);
+                              {out.text.hidden_size, out.text.vocab_size,
+                               out.text.num_hidden_layers},
+                              options.speculative == SpeculativeBackend::DFlash2);
         }
         // DSpine's 16x16 transition lattice is built from top-16 rows of the full
         // vocabulary head. An optimised shortlist head cannot produce the candidate

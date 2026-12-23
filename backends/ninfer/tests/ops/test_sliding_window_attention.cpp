@@ -202,7 +202,7 @@ int run_case(int tokens, int context_length, InputProfile profile = InputProfile
     DeviceArena workspace(std::max<std::size_t>(workspace_bytes, 1));
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                  valid_tensor, lane_tensor, floor_tensor, kGeometry, kWindow, kScale, context,
+                                  valid_tensor, lane_tensor, floor_tensor, kGeometry, kWindow, ops::SlidingWindowMask::Symmetric, kScale, context,
                                   envelope, workspace, out_tensor, nullptr);
     cuda_synchronize();
 
@@ -230,7 +230,7 @@ int run_case(int tokens, int context_length, InputProfile profile = InputProfile
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
         ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
                                       valid_tensor, lane_tensor, floor_tensor, kGeometry, kWindow,
-                                      kScale, context, envelope, workspace, out_tensor, stream);
+                                      ops::SlidingWindowMask::Symmetric, kScale, context, envelope, workspace, out_tensor, stream);
         CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
         // Reuse one captured envelope after a reselection changes the device-side floor.
@@ -357,7 +357,7 @@ int run_batch_case(bool with_floors = false) {
     }
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                  valid_tensor, lanes_tensor, floors_tensor, kGeometry, kWindow, kScale, context,
+                                  valid_tensor, lanes_tensor, floors_tensor, kGeometry, kWindow, ops::SlidingWindowMask::Symmetric, kScale, context,
                                   envelope, workspace, out_tensor, nullptr);
     cuda_synchronize();
 
