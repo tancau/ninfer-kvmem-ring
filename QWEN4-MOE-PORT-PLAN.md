@@ -2084,3 +2084,34 @@ target verify 的 MoE/稀疏注意力内核级重构（须保持累加语义过�
 8082/8081/8080 全 200；启动 DFlash2 6 drafts、state 1033 MiB、workspace 1025 MiB、
 expert cache 3653 MiB、capacity nvfp4 / runtime 2.01 GiB / free 768.7 MiB；媒体
 后缀检查首轮 `Red`、第二轮 `cache_n=916` / 76.2 tok/s；工作树干净，8092 无占用。
+
+## 第四轮阶段 37：专家缓存自适应策略按上下文长度分层（2026-12-24，已合入）
+
+背景：阶段 35 逐轮 profiling 显示 target verify 占 decode 每轮 85%–88%，专家缓存命中率
+（decode 区间约 83%–90%）仍有优化空间。检查 `ExpertTier` 发现默认每 4 个 decode pass
+才触发一轮最多 96 次 swap，短上下文专家画像漂移时换入偏慢；但单纯全局加密 swap
+在第 36 轮已观察到会拖慢长上下文（更长 verify 轮次里 mapped host 读取与 side-stream
+swap 拷贝争抢 PCIe）。因此让缓存换入节奏随上下文长度分层：
+- 短上下文（`position < 16384`）：`ExpertTierOptions{2, 96, 0.7F, 1.5F, 2.0F}`
+  （每 2 个 decode pass 触发一轮 swap）。
+- 长上下文（`position >= 16384`）：保持原有 `{4, 96, 0.7F, 1.5F, 2.0F}`。
+- 实现：`ExpertTier::set_options`（core/expert_tier.h）、`ExpertCache::set_tier_options`
+  （expert_cache.h/.cpp）；`Executor::Impl::settle_routes` 在每次 decode 的 `adapt()` 前按
+  当前 sequence position 选择档位。只改专家权重驻留槽位选择，所有数学/累加/输出不变。
+
+A/B（8092，q4c4，6 drafts/floor0.9/lookup8，nvfp4/host1536/chunk256）：
+- 短上下文两轮交替（base 116-gaf660b9e3 vs dyn）：
+  - count 124.12/124.20 vs **123.98/124.01** tok/s（噪声内）；prose2 79.12/79.12 vs
+    **79.25/79.20**（噪声内）；code 76.40/76.36 vs **80.63/80.51**（**+5.5%**）。
+  - 缓存命中率 83.12%/83.29% → **85.21%/85.21%**（+2.0pp）；输出 SHA 全部一致。
+- 中文 prose：72.82 → **74.94 tok/s（+2.9%）**；数学推理：84.97 → **87.21（+2.6%）**，
+  accepted 计数相同。
+- 10.9K 中长 prompt + 256-token 生成：decode 63.49 → **68.49 tok/s（+7.9%）**，
+  prefill 7.12 → 7.06s。
+- 18.7K 中长 prompt（已切长档）：60.71 vs 61.20 tok/s（−0.8%，噪声内），
+  prefill 11.91 vs 12.50s。
+- 101K 文本 prompt + 512-token 生成：dynamic **63.15 tok/s** vs base 64.38（差异在
+  波动内），prefill 68.34 vs 72.10s；长上下文文本短回答 51.3 tok/s、marker 正确；
+  102K 媒体 68.2 tok/s、marker + red 正确。
+- 完整质量门（dyn）：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
+  HumanEval-30 **30/30**，与基线逐题一致；无输出数值改动。

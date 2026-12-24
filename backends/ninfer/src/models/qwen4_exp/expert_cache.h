@@ -86,6 +86,8 @@ public:
     // expert matrix kernel needs (see moe_experts_gguf).
     [[nodiscard]] const void* cached(std::size_t layer, int k, std::int32_t expert) const;
     [[nodiscard]] ExpertCacheStats stats() const noexcept;
+    // Tier round frequency, swap cap and decay for the next adaptation rounds.
+    void set_tier_options(const ExpertTierOptions& options);
     // Fills every layer's slots with its most routed experts of `counts` (a recorded profile of
     // the same layers), before the first pass.
     void seed(const std::vector<std::vector<std::uint64_t>>& counts);

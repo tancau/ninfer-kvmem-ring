@@ -45,6 +45,7 @@ public:
                ExpertTierOptions options = {});
 
     [[nodiscard]] const ExpertTierOptions& options() const noexcept { return options_; }
+    void set_options(const ExpertTierOptions& options) noexcept { options_ = options; }
     [[nodiscard]] std::size_t layers() const noexcept { return experts_.size(); }
 
     // One decode or verification call's routes through `layer`: every id in range counts once.

@@ -477,6 +477,11 @@ ExpertCacheStats ExpertCache::stats() const noexcept {
     return stats_;
 }
 
+void ExpertCache::set_tier_options(const ExpertTierOptions& options) {
+    std::lock_guard lock(mutex_);
+    tier_->set_options(options);
+}
+
 void ExpertCache::hand_over(std::size_t index) {
     std::lock_guard lock(mutex_);
     layers_.at(index).handed_over = true;

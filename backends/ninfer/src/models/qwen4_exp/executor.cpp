@@ -66,6 +66,13 @@ namespace {
 constexpr std::int32_t kAlign = 256;
 // Calls wider than this run their experts through the matrix kernel, from device memory.
 constexpr std::int32_t kVectorTokens = 8;
+// Requests at or past this position use the longer-context expert tier pace (fewer swaps per
+// pass): long-context verify reads many uncached experts across PCIe, and extra side-stream
+// swap copies contend with those reads. Short contexts adapt twice as often, which measured
+// +5.5% decode on code and neutral on count/prose; the long pace keeps 101K decode at baseline.
+constexpr std::uint32_t kExpertTierLongContext = 16384;
+constexpr ExpertTierOptions kShortContextExpertTier{2, 96, 0.7F, 1.5F, 2.0F};
+constexpr ExpertTierOptions kLongContextExpertTier{4, 96, 0.7F, 1.5F, 2.0F};
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h).
 constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
 // Zero bytes after every device slot's down matrix (see expert_stream.cpp and moe_experts_gguf).
@@ -2364,7 +2371,15 @@ struct Executor::Impl {
                                          std::size_t(config.num_experts_per_tok) * mtp_routes),
                                true);
             }
-            if (decode) { cache->adapt(); }
+            if (decode) {
+                bool long_context = false;
+                for (const SequenceState& sequence : sequences) {
+                    if (sequence.position >= kExpertTierLongContext) { long_context = true; }
+                }
+                cache->set_tier_options(long_context ? kLongContextExpertTier
+                                                     : kShortContextExpertTier);
+                cache->adapt();
+            }
         }
         pending_routes = 0;
         mtp_routes     = 0;
