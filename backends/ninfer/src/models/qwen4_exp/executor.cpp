@@ -68,10 +68,11 @@ constexpr std::int32_t kAlign = 256;
 constexpr std::int32_t kVectorTokens = 8;
 // Requests at or past this position use the longer-context expert tier pace (fewer swaps per
 // pass): long-context verify reads many uncached experts across PCIe, and extra side-stream
-// swap copies contend with those reads. Short contexts adapt twice as often, which measured
-// +5.5% decode on code and neutral on count/prose; the long pace keeps 101K decode at baseline.
-constexpr std::uint32_t kExpertTierLongContext = 16384;
-constexpr ExpertTierOptions kShortContextExpertTier{2, 96, 0.7F, 1.5F, 2.0F};
+// swap copies contend with those reads. Short contexts adapt every decode pass, which measured
+// +1.8% decode on code and +4–5% at 18–27K prompt lengths, neutral on count/prose; 30K and
+// 101K prompts stay on the long pace to avoid PCIe swap/miss contention.
+constexpr std::uint32_t kExpertTierLongContext = 27648;
+constexpr ExpertTierOptions kShortContextExpertTier{1, 96, 0.7F, 1.5F, 2.0F};
 constexpr ExpertTierOptions kLongContextExpertTier{4, 96, 0.7F, 1.5F, 2.0F};
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h).
 constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
