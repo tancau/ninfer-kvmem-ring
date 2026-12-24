@@ -2246,3 +2246,30 @@ A/B（8092，q4c4，d6/f0.9/l8，nvfp4/host1536/chunk256）：
   workspace 1025 MiB、expert cache 3698 MiB；capacity KV 131,072 tokens、nvfp4、
   runtime 2.01 GiB、free 746.1 MiB。
 - 生产媒体后缀检查：首轮 `Red`、第二轮 `cache_n=916` / 77.5 tok/s；工作树干净。
+
+## 第四轮阶段 42：MoE verify 下行核半 warp 打包、padding 列跳过与 T=1 验证分派（2026-12-24，已上线）
+
+DFlash2 每轮 verify 7 个 token（chunk=8），MoE decode 的 down 核此前对 chunk 8 用 T=8 模板
+（190 寄存器，2 blocks/SM），且 Width=512 时每行只有 16 个 slice，32 线程的 warp 只用了
+前 16 个 lane 计算一行、后 16 个 lane 重复读最后一个 slice 并在归约时加 0。做了三处
+保持逐位相同的改法（`ggml_bridge_vec.cuh`）：
+1. up/down 核内 `j >= m_cols` 时提前 break，跳过 padding 重复列的激活加载、点积与归约。
+2. `moe_decode_down_dispatch` 的 chunk 8（token 5–8）改用 T=1 模板按 pair 循环；rows 核
+   只在 `args.tokens == 1` 时启用。寄存器 190 -> 92（2 -> 5 blocks/SM）。
+3. Width=512（slices==16）down 核按 half-warp 打包两行：lane 0–15 处理第 1 行、lane 16–31
+   处理第 2 行，各行在自己的 16 lane 内做 xor 8/4/2/1 归约（与原 32-lane 树加 0 的次序
+   完全一致），lane 0/16 各自 atomicAdd。寄存器 92 -> 62（5 -> 8 blocks/SM）。
+
+A/B（8092，q4c4，d6/f0.9/l8，count/prose/code，输出 SHA 全部一致）：
+- 仅跳过 padding 列：code +4.0%、prose2 +0.7%、count 持平。
+- padding + T=2 + half-warp（同轮 2 cycle）：count **143.86 vs 120.66**、prose2
+  **78.60 vs 77.17**、code **89.69 vs 80.35**（约 +19% / +2% / +12%）；与无 half-warp 的
+  T=1 版本（134.15 / 77.81 / 85.67）相比仍 +7.2% / +1.0% / +4.7%。
+- T=1 vs T=2（half-warp，3 cycle）：count **147.06 vs 143.73**、prose2 **81.44 vs 81.05**、
+  code 92.17 vs 92.18，选 T=1。
+- 中长 prompt（prod vs 最终版，2 cycle）：10.9K **70.62 vs 65.02（+8.6%）**、18.7K
+  **60.62 vs 58.18（+4.2%）**、25.5K **66.61 vs 60.46（+10.2%）**。
+- 101K：文本 marker 正确（56.0 tok/s）；102.8K 媒体 `BLUE-FALCON-7391, red.` 正确，
+  候选 decode 0.72s/62.5 tok/s vs prod 1.78s/25.3 tok/s（该路径计时波动大，无回退）。
+- 完整质量门：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
+  HumanEval-30 **30/30**，与基线逐题一致。

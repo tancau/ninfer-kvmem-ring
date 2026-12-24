@@ -1185,6 +1185,7 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
             float d[T], sum[T];
 #pragma unroll
             for (int j = 0; j < T; ++j) {
+                if (j >= m_cols) { break; }
                 const int c     = c0 + min(j, m_cols - 1);
                 const int col   = prepared ? columns[c] : c;
                 const float2 dv = __half22float2(d_base[col * slices + s]);
@@ -1207,6 +1208,7 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
                 decode_slice<D>(second + at, s % kPerBlock, table, up_slice);
 #pragma unroll
                 for (int j = 0; j < T; ++j) {
+                    if (j >= m_cols) { break; }
                     const float g = dot_slice<D>(gate_slice, a[j], d[j], sum[j], qs_sum[j]);
                     const float u = dot_slice<D>(up_slice, a[j], d[j], sum[j], qs_sum[j]);
                     if (live) {
@@ -1224,6 +1226,7 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
             for (int r = 0; r < 2; ++r) {
 #pragma unroll
                 for (int j = 0; j < T; ++j) {
+                    if (j >= m_cols) { break; }
 #pragma unroll
                     for (int o = 16; o > 0; o >>= 1) {
                         acc[pass][r][j] += __shfl_xor_sync(0xFFFFFFFFu, acc[pass][r][j], o);
@@ -1342,79 +1345,162 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
         const int lane                 = threadIdx.x & 31;
         const int stride               = gridDim.x * kVecWarps * kRows;
         const int row_base             = (blockIdx.x * kVecWarps + warp) * kRows;
-        // slices < 32: one pass over them. As in moe_decode_up, every load is unconditional (a
-        // lane past the last slice reads the last one) and only the sums are predicated.
-        const bool live                = lane < slices;
-        const int s                    = min(lane, slices - 1);
-        for (int c0 = 0; c0 < n; c0 += T) {
-            const int m_cols = min(T, n - c0);
-            float acc[kDecodeRowPasses][kRows][T];
+        // Width 512 has 16 slices per row: a warp's two rows take its two half-warps, so one
+        // decode/dot pass covers both rows and each half sums its own 16 lanes (the same xor
+        // tree as the 32-lane form, whose upper half used to contribute zeros). Wider rows keep
+        // the two-round layout over all 32 lanes.
+        if constexpr (slices == 16) {
+            const int s    = lane & 15;
+            const int half = lane >> 4;
+            for (int c0 = 0; c0 < n; c0 += T) {
+                const int m_cols = min(T, n - c0);
+                float acc[kDecodeRowPasses][kRows][T];
 #pragma unroll
-            for (int pass = 0; pass < kDecodeRowPasses; ++pass) {
+                for (int pass = 0; pass < kDecodeRowPasses; ++pass) {
 #pragma unroll
-                for (int r = 0; r < kRows; ++r) {
+                    for (int r = 0; r < kRows; ++r) {
 #pragma unroll
-                    for (int j = 0; j < T; ++j) { acc[pass][r][j] = 0.0f; }
+                        for (int j = 0; j < T; ++j) { acc[pass][r][j] = 0.0f; }
+                    }
                 }
-            }
-            {
-                int a[T][8], qs_sum[T];
-                float d[T], sum[T];
+                {
+                    int a[T][8], qs_sum[T];
+                    float d[T], sum[T];
 #pragma unroll
-                for (int j = 0; j < T; ++j) {
-                    const int c     = c0 + min(j, m_cols - 1);
-                    const int col   = prepared ? pairs[c] : c;
-                    const float2 dv = __half22float2(d_base[col * slices + s]);
-                    d[j]            = dv.x;
-                    sum[j]          = dv.y;
-                    qs_sum[j]       = kT ? s_base[col * slices + s] : 0;
-                    const auto* q   = reinterpret_cast<const int4*>(q_base + col * kWidth + 32 * s);
-                    const int4 v0 = q[0], v1 = q[1];
-                    a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
-                    a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
+                    for (int j = 0; j < T; ++j) {
+                        if (j >= m_cols) { break; }
+                        const int c     = c0 + min(j, m_cols - 1);
+                        const int col   = prepared ? pairs[c] : c;
+                        const float2 dv = __half22float2(d_base[col * slices + s]);
+                        d[j]            = dv.x;
+                        sum[j]          = dv.y;
+                        qs_sum[j]       = kT ? s_base[col * slices + s] : 0;
+                        const auto* q   = reinterpret_cast<const int4*>(q_base + col * kWidth + 32 * s);
+                        const int4 v0 = q[0], v1 = q[1];
+                        a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
+                        a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
+                    }
+#pragma unroll
+                    for (int pass = 0; pass < kDecodeRowPasses; ++pass) {
+                        const int row0 = row_base + pass * stride;
+                        const int drow = min(row0 + half, p.rows - 1);
+                        Slice sl;
+                        decode_slice<D>(first + std::int64_t(drow) * p.row_bytes +
+                                            std::int64_t(s / kPerBlock) * D::kBlockBytes,
+                                        s % kPerBlock, table, sl);
+#pragma unroll
+                        for (int j = 0; j < T; ++j) {
+                            if (j >= m_cols) { break; }
+                            const float v = dot_slice<D>(sl, a[j], d[j], sum[j], qs_sum[j]);
+                            acc[pass][half][j] += v;
+                        }
+                    }
                 }
 #pragma unroll
                 for (int pass = 0; pass < kDecodeRowPasses; ++pass) {
                     const int row0 = row_base + pass * stride;
 #pragma unroll
                     for (int r = 0; r < kRows; ++r) {
-                        Slice sl;
-                        decode_slice<D>(first + std::int64_t(min(row0 + r, p.rows - 1)) * p.row_bytes +
-                                            std::int64_t(s / kPerBlock) * D::kBlockBytes,
-                                        s % kPerBlock, table, sl);
 #pragma unroll
                         for (int j = 0; j < T; ++j) {
-                            const float v = dot_slice<D>(sl, a[j], d[j], sum[j], qs_sum[j]);
-                            if (live) { acc[pass][r][j] += v; }
+                            if (j >= m_cols) { break; }
+#pragma unroll
+                            for (int o = 8; o > 0; o >>= 1) {
+                                acc[pass][r][j] += __shfl_xor_sync(0xFFFFFFFFu, acc[pass][r][j], o);
+                            }
                         }
+                    }
+                    if ((lane & 15) != 0) { continue; }
+                    const int arow = row0 + half;
+                    if (arow >= p.rows) { continue; }
+#pragma unroll
+                    for (int j = 0; j < T; ++j) {
+                        if (j >= m_cols) { break; }
+                        const int pair = pairs[c0 + j];
+                        atomicAdd(p.fixed + std::int64_t(pair / p.per_token) * p.rows + arow,
+                                  static_cast<unsigned long long>(
+                                      fixed_product(acc[pass][half][j], p.weights[pair])));
                     }
                 }
             }
+        } else {
+            // slices < 32: one pass over them. As in moe_decode_up, every load is unconditional (a
+            // lane past the last slice reads the last one) and only the sums are predicated.
+            const bool live                = lane < slices;
+            const int s                    = min(lane, slices - 1);
+            for (int c0 = 0; c0 < n; c0 += T) {
+                const int m_cols = min(T, n - c0);
+                float acc[kDecodeRowPasses][kRows][T];
 #pragma unroll
-            for (int pass = 0; pass < kDecodeRowPasses; ++pass) {
-                const int row0 = row_base + pass * stride;
+                for (int pass = 0; pass < kDecodeRowPasses; ++pass) {
 #pragma unroll
-                for (int r = 0; r < kRows; ++r) {
+                    for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+                        for (int j = 0; j < T; ++j) { acc[pass][r][j] = 0.0f; }
+                    }
+                }
+                {
+                    int a[T][8], qs_sum[T];
+                    float d[T], sum[T];
 #pragma unroll
                     for (int j = 0; j < T; ++j) {
+                        if (j >= m_cols) { break; }
+                        const int c     = c0 + min(j, m_cols - 1);
+                        const int col   = prepared ? pairs[c] : c;
+                        const float2 dv = __half22float2(d_base[col * slices + s]);
+                        d[j]            = dv.x;
+                        sum[j]          = dv.y;
+                        qs_sum[j]       = kT ? s_base[col * slices + s] : 0;
+                        const auto* q   = reinterpret_cast<const int4*>(q_base + col * kWidth + 32 * s);
+                        const int4 v0 = q[0], v1 = q[1];
+                        a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
+                        a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
+                    }
 #pragma unroll
-                        for (int o = 16; o > 0; o >>= 1) {
-                            acc[pass][r][j] += __shfl_xor_sync(0xFFFFFFFFu, acc[pass][r][j], o);
+                    for (int pass = 0; pass < kDecodeRowPasses; ++pass) {
+                        const int row0 = row_base + pass * stride;
+#pragma unroll
+                        for (int r = 0; r < kRows; ++r) {
+                            Slice sl;
+                            decode_slice<D>(first + std::int64_t(min(row0 + r, p.rows - 1)) * p.row_bytes +
+                                                std::int64_t(s / kPerBlock) * D::kBlockBytes,
+                                            s % kPerBlock, table, sl);
+#pragma unroll
+                            for (int j = 0; j < T; ++j) {
+                                if (j >= m_cols) { break; }
+                                const float v = dot_slice<D>(sl, a[j], d[j], sum[j], qs_sum[j]);
+                                if (live) { acc[pass][r][j] += v; }
+                            }
                         }
                     }
                 }
-                if (lane != 0 || row0 >= p.rows) { continue; }
 #pragma unroll
-                for (int j = 0; j < T; ++j) {
-                    if (j >= m_cols) { break; }
-                    const int pair = pairs[c0 + j];
+                for (int pass = 0; pass < kDecodeRowPasses; ++pass) {
+                    const int row0 = row_base + pass * stride;
 #pragma unroll
                     for (int r = 0; r < kRows; ++r) {
-                        const int row = row0 + r;
-                        if (row >= p.rows) { break; }
-                        atomicAdd(p.fixed + std::int64_t(pair / p.per_token) * p.rows + row,
-                                  static_cast<unsigned long long>(
-                                      fixed_product(acc[pass][r][j], p.weights[pair])));
+#pragma unroll
+                        for (int j = 0; j < T; ++j) {
+                            if (j >= m_cols) { break; }
+#pragma unroll
+                            for (int o = 16; o > 0; o >>= 1) {
+                                acc[pass][r][j] += __shfl_xor_sync(0xFFFFFFFFu, acc[pass][r][j], o);
+                            }
+                        }
+                    }
+                    if (lane != 0 || row0 >= p.rows) { continue; }
+#pragma unroll
+                    for (int j = 0; j < T; ++j) {
+                        if (j >= m_cols) { break; }
+                        const int pair = pairs[c0 + j];
+#pragma unroll
+                        for (int r = 0; r < kRows; ++r) {
+                            const int row = row0 + r;
+                            if (row >= p.rows) { break; }
+                            atomicAdd(p.fixed + std::int64_t(pair / p.per_token) * p.rows + row,
+                                      static_cast<unsigned long long>(
+                                          fixed_product(acc[pass][r][j], p.weights[pair])));
+                        }
                     }
                 }
             }
@@ -1586,7 +1672,7 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
 
 template <ggml_type type, int T, int Width>
 void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
-    if (T == 1 && args.records != nullptr && args.y == nullptr) {
+    if (T == 1 && args.tokens == 1 && args.records != nullptr && args.y == nullptr) {
         if (args.slots > kDownSlots) { throw std::invalid_argument("gguf moe decode: too many slots"); }
         const int per_block = kDownWarps * 2;
         moe_decode_down_rows_kernel<type, T, Width>
@@ -1662,7 +1748,7 @@ void moe_decode_down_dispatch(const MoeDecodeDownArgs& args, int chunk, cudaStre
     case 1: return vec::moe_decode_down_chunk<type, 1, Width>(args, stream);
     case 2: return vec::moe_decode_down_chunk<type, 2, Width>(args, stream);
     case 4: return vec::moe_decode_down_chunk<type, 4, Width>(args, stream);
-    default: return vec::moe_decode_down_chunk<type, 8, Width>(args, stream);
+    default: return vec::moe_decode_down_chunk<type, 1, Width>(args, stream);
     }
 }
 
