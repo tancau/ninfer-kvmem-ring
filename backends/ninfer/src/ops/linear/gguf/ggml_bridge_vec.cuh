@@ -1748,7 +1748,13 @@ void moe_decode_down_dispatch(const MoeDecodeDownArgs& args, int chunk, cudaStre
     case 1: return vec::moe_decode_down_chunk<type, 1, Width>(args, stream);
     case 2: return vec::moe_decode_down_chunk<type, 2, Width>(args, stream);
     case 4: return vec::moe_decode_down_chunk<type, 4, Width>(args, stream);
-    default: return vec::moe_decode_down_chunk<type, 1, Width>(args, stream);
+    default:
+        // Routed verify experts mostly serve one pair each; the shared expert (records ==
+        // nullptr) serves every token of the call, so it reads its rows once for all columns.
+        if (args.records == nullptr) {
+            return vec::moe_decode_down_chunk<type, 8, Width>(args, stream);
+        }
+        return vec::moe_decode_down_chunk<type, 1, Width>(args, stream);
     }
 }
 

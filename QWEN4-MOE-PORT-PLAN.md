@@ -2280,3 +2280,28 @@ A/B（8092，q4c4，d6/f0.9/l8，count/prose/code，输出 SHA 全部一致）�
   workspace 1025 MiB、expert cache 3653 MiB；capacity KV 131,072 tokens、nvfp4、
   runtime 2.01 GiB、free 753.1 MiB。
 - 生产媒体后缀检查：首轮 `Red`（73.5 tok/s）、第二轮 `cache_n=916` / 84.1 tok/s；工作树干净。
+
+## 第四轮阶段 43：MoE 通用分支 shared expert 并发/宽 down、sparse attention 空闲 split 跳过（2026-12-25，已上线）
+
+decode 分阶段探针（临时环境变量 `Q4_DECODE_PROFILE`，已移除）显示 eager verify 每轮约
+42ms，其中 MoE 25.7ms（61%）、mixer(GDN/QSA) 8.0ms、hyper 6.1ms、head 1.9ms、tap 0.4ms；
+同时发现 `--expert-misses mapped` 走通用 `moe_experts_gguf` 分支，shared expert 未使用
+side stream（串行在主 stream 上），且阶段 42 的 T=1 verify down 让 shared down（n=7 列）
+重复解码权重 7 次。改动：
+1. `run_moe` 通用分支在支持 decode 时显式调用 `moe_experts_gguf_decode_begin(..., &rank.side)`
+   与 finish：shared expert 在 side stream 上与主 up 并发，finish 在 store 前 join。
+2. down 分派 chunk 8 且 `records == nullptr`（shared expert）走 T=8 模板，一次覆盖全部列；
+   路由 verify（records != nullptr）保持 T=1。
+3. sparse attention split 核：越界的空闲 split 直接写 partial sum=0 后返回，跳过 query 加载、
+   Hadamard 旋转和 256-float partial 写入；merge 核按 first/counts 计算 active splits 只遍历
+   有效 split。
+
+A/B（8092，q4c4，d6/f0.9/l8，输出 SHA 全部一致）：
+- 短上下文 3 轮：count **145.25 vs 143.81**（+1.0%）、prose2 **81.59 vs 80.17**（+1.8%）、
+  code **92.36 vs 90.63**（+1.9%）。
+- 25.5K prompt 4 轮：median **68.91 vs 68.22**、mean 68.64 vs 67.04（无回退）。
+- 101K：文本 marker 正确 55.0 tok/s；102.8K 媒体 `BLUE-FALCON-7391, red.` 正确、80.3 tok/s。
+- `--expert-misses staged` vs mapped：staged 明显更慢（136.6/72.2/83.6 vs 145.4/81.6/91.7），
+  保持 mapped。
+- 完整质量门：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
+  HumanEval-30 **30/30**，与基线逐题一致。

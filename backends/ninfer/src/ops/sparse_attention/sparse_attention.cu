@@ -275,6 +275,21 @@ __global__ void __launch_bounds__(QueryHeads / kKvHeads * 32)
     const int* blocks    = selected + static_cast<std::int64_t>(t) * kTopBlocks;
     const int begin      = Split ? static_cast<int>(blockIdx.z) * kSplitPositions : 0;
     const int end        = Split ? min(total, begin + kSplitPositions) : total;
+    if constexpr (Split) {
+        // A split past the query positions has no partial softmax: only its zero sum has to
+        // reach the merge kernel. Skipping the query load and its rotation keeps empty splits
+        // out of the shared staging and the full-width partial write.
+        if (begin >= end) {
+            if (lane == 0) {
+                float* slot = partial +
+                              ((static_cast<std::int64_t>(t) * kSplits + blockIdx.z) * QueryHeads +
+                               q_head) *
+                                  kPartialFloats;
+                slot[kHeadDim + 1] = 0.0f;
+            }
+            return;
+        }
+    }
 
     {
         // Lane l holds dimensions l + 32 r, the layout the key rotation used.
@@ -439,19 +454,26 @@ __global__ void __launch_bounds__(QueryHeads / kKvHeads * 32)
 // rescaled to the common maximum. A split with no positions has a zero sum and adds nothing.
 template <int QueryHeads>
 __global__ void __launch_bounds__(kHeadDim)
-    sparse_attention_merge_kernel(const float* __restrict__ partial,
+    sparse_attention_merge_kernel(const int* __restrict__ first,
+                                  const int* __restrict__ counts,
+                                  const float* __restrict__ partial,
                                   __nv_bfloat16* __restrict__ out) {
     const int t = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const int position   = *first + t;
+    const int count      = counts[t];
+    const int tail_begin = (position + 1) / 4 * 4;
+    const int total      = 4 * count + (position + 1 - tail_begin);
+    const int splits     = min(kSplits, (total + kSplitPositions - 1) / kSplitPositions);
     const float* first_split =
         partial + (static_cast<std::int64_t>(t) * kSplits * QueryHeads + head) * kPartialFloats;
     constexpr std::int64_t kStride = std::int64_t(QueryHeads) * kPartialFloats;
     float maximum                  = -INFINITY;
-    for (int s = 0; s < kSplits; ++s) {
+    for (int s = 0; s < splits; ++s) {
         const float* slot = first_split + s * kStride;
         if (slot[kHeadDim + 1] > 0.0f) maximum = fmaxf(maximum, slot[kHeadDim]);
     }
     float sum = 0.0f, value = 0.0f;
-    for (int s = 0; s < kSplits; ++s) {
+    for (int s = 0; s < splits; ++s) {
         const float* slot = first_split + s * kStride;
         if (slot[kHeadDim + 1] > 0.0f) {
             const float weight = __expf(slot[kHeadDim] - maximum);
@@ -494,7 +516,7 @@ void launch(const __nv_bfloat16* q, const int* first, const int* selected, const
             q, first, selected, counts, planes, table, scale, out, partial);
     CUDA_CHECK(cudaGetLastError());
     sparse_attention_merge_kernel<QueryHeads>
-        <<<dim3(tokens, QueryHeads), kHeadDim, 0, stream>>>(partial, out);
+        <<<dim3(tokens, QueryHeads), kHeadDim, 0, stream>>>(first, counts, partial, out);
     CUDA_CHECK(cudaGetLastError());
 }
 
