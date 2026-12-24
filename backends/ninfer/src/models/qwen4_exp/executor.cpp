@@ -66,13 +66,17 @@ namespace {
 constexpr std::int32_t kAlign = 256;
 // Calls wider than this run their experts through the matrix kernel, from device memory.
 constexpr std::int32_t kVectorTokens = 8;
-// Requests at or past this position use the longer-context expert tier pace (fewer swaps per
-// pass): long-context verify reads many uncached experts across PCIe, and extra side-stream
-// swap copies contend with those reads. Short contexts adapt every decode pass, which measured
-// +1.8% decode on code and +4–5% at 18–27K prompt lengths, neutral on count/prose; 30K and
-// 101K prompts stay on the long pace to avoid PCIe swap/miss contention.
+// Requests at or past kExpertTierLongContext use the longer-context expert tier pace (fewer
+// swaps per pass): long-context verify reads many uncached experts across PCIe, and extra
+// side-stream swap copies contend with those reads. Below that, requests shorter than
+// kExpertTierFastContext use the lowest promotion thresholds (1.2 gain, 1 count), which measured
+// +0.5–0.8% on short count/prose/code and +3–11% at 10–25K prompts; 26–27.5K prompts use the
+// middle short pace (1.5 gain, 2 count), and 30K/101K prompts stay on the long pace to avoid
+// PCIe swap/miss contention.
 constexpr std::uint32_t kExpertTierLongContext = 27648;
+constexpr std::uint32_t kExpertTierFastContext = 26000;
 constexpr ExpertTierOptions kShortContextExpertTier{1, 96, 0.7F, 1.5F, 2.0F};
+constexpr ExpertTierOptions kFastContextExpertTier{1, 96, 0.7F, 1.2F, 1.0F};
 constexpr ExpertTierOptions kLongContextExpertTier{4, 96, 0.7F, 1.5F, 2.0F};
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h).
 constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
@@ -2373,12 +2377,15 @@ struct Executor::Impl {
                                true);
             }
             if (decode) {
-                bool long_context = false;
+                std::uint32_t position = 0;
                 for (const SequenceState& sequence : sequences) {
-                    if (sequence.position >= kExpertTierLongContext) { long_context = true; }
+                    position = std::max(position, sequence.position);
                 }
-                cache->set_tier_options(long_context ? kLongContextExpertTier
-                                                     : kShortContextExpertTier);
+                cache->set_tier_options(
+                    position >= kExpertTierLongContext
+                        ? kLongContextExpertTier
+                        : position < kExpertTierFastContext ? kFastContextExpertTier
+                                                            : kShortContextExpertTier);
                 cache->adapt();
             }
         }
