@@ -2239,3 +2239,10 @@ A/B（8092，q4c4，d6/f0.9/l8，nvfp4/host1536/chunk256）：
   HumanEval-30 **30/30**，与基线逐题一致。
 - 长上下文最终构建：101,870-token 文本 marker 正确；102,775-token 媒体
   `BLUE-FALCON-7391, red.` 正确，媒体 decode 70.8 tok/s。
+
+上线验证（版本 `0.12.0-rtx3090+ssd-fork-20261130-124-g3b9ac537d`，提交 `3b9ac537d`）：
+- 干净重编；8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致；8092 无占用。
+- 启动：DFlash2 6 drafts；engine ready 18.9s；weights 3.72 GiB、state 1033 MiB、
+  workspace 1025 MiB、expert cache 3698 MiB；capacity KV 131,072 tokens、nvfp4、
+  runtime 2.01 GiB、free 746.1 MiB。
+- 生产媒体后缀检查：首轮 `Red`、第二轮 `cache_n=916` / 77.5 tok/s；工作树干净。
