@@ -2153,3 +2153,11 @@ A/B（8092，q4c4，6 drafts/floor0.9/lookup8，nvfp4/host1536/chunk256）：
    不改变任何数学/累加/输出。
 4. 长上下文正确性（最终构建）：101,870-token 文本回答 marker 正确；102,775-token
    媒体回答 `BLUE-FALCON-7391, red.`（marker + 红圈）正确。
+
+上线验证（版本 `0.12.0-rtx3090+ssd-fork-20261130-120-gdd6c333ee`，提交 `dd6c333ee`）：
+- 干净重编；8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致；8092 无占用。
+- 启动：DFlash2 6 drafts；engine ready 18.6s；weights 3.72 GiB、state 1033 MiB、
+  workspace 1025 MiB、expert cache 3653 MiB；capacity KV 131,072 tokens、nvfp4、
+  runtime 2.01 GiB、free 782.8 MiB。
+- 生产媒体后缀检查：首轮 `Red`、第二轮 `cache_n=916` / 74.6 tok/s；chat 正常；
+  工作树干净。
