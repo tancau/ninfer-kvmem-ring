@@ -2043,3 +2043,44 @@ A/B（8092，nvfp4、host1536、chunk256、并发 1；C: `full-dflash2.ninfer` +
 - 旧 `full-dflash2.ninfer`、`expert-profile-dflash2.bin` 与
   `Start-Qwen4-Prod.ps1.dflash2-q8.bak`、`Start-Qwen4-Prod.ps1.mtp-bak` 保留；新版
   artifact 同时备份在 I: 的 `dflash2-qwen4/` 目录，工作树干净。
+
+## 第四轮阶段 36：引擎侧后续候选复测（自适应宽度/显存余量/profile/预热/稀疏注意力，全部否决）
+
+在阶段 35 基础上按“先试低风险引擎候选”的顺序做了 6 组真实 A/B（8092，q4c4，
+d6/f0.9/l8，nvfp4/host1536/chunk256，单引擎；全部为临时改动，未合入）：
+
+1. DFlash2 自适应宽度（临时允许 `--adaptive-mtp` 与 `--spec dflash2` 共用现有
+   `MtpAdaptiveBatchController`，观察窗口/成本模型）：
+   - count 120.54 vs 静态 122.65 tok/s（−1.7%）、prose2 77.80 vs 78.57（−1.0%）、
+     code 75.42 vs 75.73（−0.4%）、16K needle decode 46.31 vs 51.57（−10.2%），
+     输出 SHA 相同；否决并回退。原因：DFlash2 proposal 宽度固定为 verify_width，
+     floor 0.9 已按 selector 置信度逐轮截断，附加窗口上限只减少可接受草稿。
+2. 降低 `kGrowthMargin`（640 MiB）换取更大 auto expert cache：
+   - 384 MiB：expert cache 3698→3969 MiB，free 761→487 MiB；短上下文两轮
+     count **126.49/126.48** vs 基线 123.28/122.84（+2.9%）、prose2 80.18/80.10 vs
+     78.71/78.54（+1.9%）、code 77.73/77.75 vs 75.95/75.80（+2.5%）；但 101K decode
+     多轮仅 49.1–61.2 tok/s vs 基线 64.5–64.8（长上下文显存余量不足，出现回退）。
+   - 512 MiB：cache 3833 MiB，短上下文 +1.2%，101K decode 63.87/62.02 vs
+     64.65/64.55（−1%～−4%）。否决，保留 640 MiB 余量（生产 free ~750 MiB）。
+3. grow 后用 routing profile 重新 seed 新增槽（`cache_profile` 持久化并在
+   `grow_expert_cache` 调 `seed`）：count 122.8 vs 123.0、prose2 78.7 vs 78.7、
+   code 75.9 vs 75.9 tok/s，无收益；否决。
+4. profile 来源对照（recorded vs builtin vs 全零 uniform）：稳态 count 122.6/122.4、
+   prose2 78.8/78.8、code 75.8/75.7，无收益；保持 recorded profile（生产
+   `--expert-profile-out` 继续更新）。
+5. DFlash2 warm-up 预捕获全部 verification 宽度 2..7 的图：
+   - 启动 ready 21.3–22.1s vs 18.0–18.8s（CUDA graphs ready 2.2–2.3s vs 1.1–1.2s），
+     但 fresh server 首个 prose 请求 decode 10.30/10.26s vs 10.28/10.26s，无收益；
+     否决并回退（避免 +3.5s 启动）。
+6. `sparse_attention_kernel` value 累加循环 `#pragma unroll 4`（算术顺序不变）：
+   16K needle prefill 11.89/11.91s vs 基线 11.93/11.98s，decode 在噪声内；无收益，回退。
+
+结论：这 6 项均无净收益或不满足不回归红线，全部不纳入生产；当前最优配置仍是阶段 35
+的 q4c4 + 6 drafts / floor0.9 / lookup8 + 640 MiB 余量。进一步引擎收益需要
+target verify 的 MoE/稀疏注意力内核级重构（须保持累加语义过质量门），或更大显存结构
+改造，不再做参数/余量微调。
+
+恢复：干净重编版本 `0.12.0-rtx3090+ssd-fork-20261130-116-gaf660b9e3`，生产
+8082/8081/8080 全 200；启动 DFlash2 6 drafts、state 1033 MiB、workspace 1025 MiB、
+expert cache 3653 MiB、capacity nvfp4 / runtime 2.01 GiB / free 768.7 MiB；媒体
+后缀检查首轮 `Red`、第二轮 `cache_n=916` / 76.2 tok/s；工作树干净，8092 无占用。
