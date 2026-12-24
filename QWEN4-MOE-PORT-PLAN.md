@@ -2195,3 +2195,24 @@ A/B（8092，q4c4，6 drafts/floor0.9/lookup8，nvfp4/host1536/chunk256）：
 DFlash2 6 drafts、state 1033 MiB、workspace 1025 MiB、expert cache 3698 MiB、
 capacity nvfp4 / runtime 2.01 GiB / free 746.1 MiB；媒体后缀首轮 `Red`、第二轮
 `cache_n=916` / 74.4 tok/s；工作树干净、8092 无占用。
+
+## 第四轮阶段 40：MoE verify down 行核路径扩展与 DFlash2 floor 细扫（2026-12-24，全部否决）
+
+1. `moe_decode_down_rows_kernel` 从 `T=1` 扩展到 verify 宽度 `T=2/4/8`：
+   - 动机：`moe_decode_down_kernel` 对每个 slot 块用 `atomicAdd` 写 fixed sum，而 rows
+     核按行在寄存器累加、每个 token 行只 atomicAdd 一次；两者整数 fixed 求和等价。
+   - 实测（q4c4 短上下文）输出 SHA 完全一致，但 decode：count 87.94 vs 122.49、
+     prose2 69.02 vs 78.12、code 57.54 vs 79.61 tok/s（约 −25%～−28%）；
+     原因是 rows 核只按行分组（128 blocks）串行扫描全部 16–64 slots，verify 并行度大跌。
+   - 回退；保留 `T>1` 的原 slot 并行 down 核。
+2. `--draft-min-p` 细扫（d6/lookup8，q4c4，count/prose/code）：
+   - floor 0.82: count 125.41、prose2 77.17、code 80.81
+   - 0.85: 124.39 / 77.50 / 80.59；0.88: 123.67 / 77.76 / 81.10；
+     0.90: **122.38 / 78.11 / 81.20**；0.92: 122.00 / 77.20 / 80.82；
+     0.95: 121.80 / 76.56 / 80.56。
+   - 0.90 保持 prose/code 最优且 count 平衡，不调整。
+
+恢复：干净重编版本 `0.12.0-rtx3090+ssd-fork-20261130-122-g6bb1582bc`；生产
+8082/8081/8080 全 **200**；DFlash2 6 drafts、state 1033 MiB、workspace 1025 MiB、
+expert cache 3653 MiB、capacity nvfp4 / runtime 2.01 GiB / free 763.3 MiB；媒体后缀
+首轮 `Red`、第二轮 `cache_n=916` / 74.3 tok/s；工作树干净，8092 无占用。
