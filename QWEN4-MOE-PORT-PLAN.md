@@ -2387,3 +2387,11 @@ A/B（8092，q4c4，d6/f0.9/l8，prod=`132-g82d3ba958`）：
   prefill 未见回退（TEXT prompt_ms 65.84s，MEDIA 67.06s）。
 - 完整质量门：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
   HumanEval-30 **30/30**，与基线逐题一致。
+
+上线验证（版本 `0.12.0-rtx3090+ssd-fork-20261130-134-g653c20cb1`，提交 `653c20cb1`）：
+- 干净重编；8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致；8092 无占用。
+- 启动：DFlash2 6 drafts；engine ready 19.5s；weights 3.72 GiB、state 1033 MiB、
+  workspace **845 MiB**、expert cache **3833 MiB**；capacity KV 131,072 tokens、nvfp4、
+  runtime **1.83 GiB**、free 768.8 MiB。
+- 生产媒体后缀检查：首轮 `Red`（cache_n=916，75.8 tok/s）、第二轮 `cache_n=1826` / 89.8 tok/s；
+  工作树干净。
