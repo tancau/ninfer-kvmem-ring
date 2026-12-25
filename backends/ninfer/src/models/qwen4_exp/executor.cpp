@@ -4347,6 +4347,19 @@ struct Executor::Impl {
                                  .bytes = total - keep});
             }
         }
+        // Narrow passes (decode/verify, draft and materialize) use well under 8 MiB of the
+        // workspace arena; its tail above 64 MiB only serves wide prompt passes, which reclaim
+        // the loans before they allocate from it.
+        if (ranks[0].workspace) {
+            constexpr std::size_t kPrefix = std::size_t(64) << 20;
+            const std::size_t capacity    = ranks[0].workspace->capacity();
+            if (capacity > kPrefix) {
+                loans.push_back({.rank = 0,
+                                 .base = static_cast<std::byte*>(ranks[0].workspace->base()) +
+                                         kPrefix,
+                                 .bytes = capacity - kPrefix});
+            }
+        }
         if (!loans.empty()) {
             const auto lent = cache->lend(loans);
             for (std::size_t r = 0; r < lent.size(); ++r) {

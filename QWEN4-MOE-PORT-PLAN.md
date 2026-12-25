@@ -2395,3 +2395,20 @@ A/B（8092，q4c4，d6/f0.9/l8，prod=`132-g82d3ba958`）：
   runtime **1.83 GiB**、free 768.8 MiB。
 - 生产媒体后缀检查：首轮 `Red`（cache_n=916，75.8 tok/s）、第二轮 `cache_n=1826` / 89.8 tok/s；
   工作树干净。
+
+## 第四轮阶段 47：workspace arena 尾部借给 expert cache（2026-12-25，已上线）
+
+阶段 45/46 借出 span 缓冲与 logits 尾部后，继续处理 workspace：原 arena 317.7 MiB 中
+prefill MoE group 占 302 MiB，而窄 pass（decode/verify/draft/materialize）实测峰值仅
+≤3.6 MiB（draft 2.9、context 2.6、verify 3.6）。因此：
+- `ExpertCache::kMaxLoans` 7→8（Ranges 9→10 段、lent 8 槽）。
+- `grow_expert_cache` 将 workspace arena 64 MiB 之后的尾部作为第 8 个 loan 交给缓存：
+  wide pass 的 `place_pools(true)` 先 reclaim，窄 pass give_back；前 64 MiB 保留安全余量。
+- `Q4_WS_PEAK` 临时探针已移除；输出 SHA 全部一致，完整质量门逐题一致。
+
+A/B（8092，q4c4，d6/f0.9/l8，prod=`134-g653c20cb1`）：
+- 短上下文 2 轮：count **158.38 vs 155.75**（+1.7%）、prose2 **87.96 vs 87.21**（+0.9%）、
+  code **100.67 vs 99.33**（+1.3%）；expert cache 3879→4104 MiB、workspace 845→619 MiB。
+- 101K：文本 marker 正确 58.5 tok/s；102.8K 媒体 `BLUE-FALCON-7391, red.` 正确；prefill 无回退。
+- 完整质量门：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
+  HumanEval-30 **30/30**，与基线逐题一致。

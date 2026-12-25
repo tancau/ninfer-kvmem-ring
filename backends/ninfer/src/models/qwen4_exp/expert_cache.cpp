@@ -618,7 +618,7 @@ std::vector<std::uint64_t> ExpertCache::lend(std::span<const Loan> loans) {
         }
         const std::size_t k = lent_by_rank[loan.rank]++;
         if (k >= kMaxLoans) {
-            throw std::invalid_argument("expert cache: at most seven lent buffers a rank");
+            throw std::invalid_argument("expert cache: at most eight lent buffers a rank");
         }
         const auto it = on_rank.find(loan.rank);
         if (it == on_rank.end()) { continue; }
