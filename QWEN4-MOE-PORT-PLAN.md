@@ -2312,3 +2312,22 @@ A/B（8092，q4c4，d6/f0.9/l8，输出 SHA 全部一致）：
   workspace 1025 MiB、expert cache 3608 MiB；capacity KV 131,072 tokens、nvfp4、
   runtime 2.01 GiB、free 756.4 MiB。
 - 生产媒体后缀检查：首轮 `Red`（77.3 tok/s）、第二轮 `cache_n=916` / 85.5 tok/s；工作树干净。
+
+## 第四轮阶段 44：MoE up 核行级共享内存协作加载（2026-12-25，已上线）
+
+阶段 42/43 后 MoE 仍约占 verify 每轮六成。up 核在 IQ3_XXS、Hidden 2048 下每行 784B
+（49 个 16 字节向量）；原路径每个 warp 用大量 2B/4B 零散加载读取 gate/up 行 slice。
+改动（`ggml_bridge_vec.cuh` 的 `moe_decode_up_kernel`，仅 `type==IQ3_XXS && Hidden==2048`）：
+- 每个 pass 一个 warp 把自己负责的 gate/up 两行用合并 `uint4` 加载写入共享内存
+  （每块 25,088B，总共享内存 27,216B，仍 1 block/SM）；
+- 各 lane 从共享内存解码自己的 slice；累加顺序保持（每个 acc 元素仍先 slice l 后 l+32），
+  输出与 SHA 完全一致。
+- 同时试过 16×256 预符号网格表（预计算 `negate_bytes`）无额外收益，已回退。
+
+A/B（8092，q4c4，d6/f0.9/l8，prod=`128-g70d11b4ad`，输出 SHA 全部一致）：
+- 短上下文 2 轮：count **153.09 vs 152.75**（+0.2%）、prose2 **85.81 vs 85.71**（+0.1%）、
+  code **97.21 vs 96.56**（+0.7%）。
+- 25.5K prompt 2 轮：**74.35 vs 74.16**（+0.3%）。
+- 101K：文本 marker 正确 53.6 tok/s；102.8K 媒体 `BLUE-FALCON-7391, red.` 正确、78.9 tok/s。
+- 完整质量门：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
+  HumanEval-30 **30/30**，与基线逐题一致。

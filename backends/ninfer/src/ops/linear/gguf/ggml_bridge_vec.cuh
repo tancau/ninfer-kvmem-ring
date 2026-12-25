@@ -1093,6 +1093,9 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
     constexpr int slices      = k / 32;
     constexpr int kSliceIters = (slices + 31) / 32;
     constexpr bool kT         = transposed<D>::value;
+    constexpr bool kStageUp   = type == GGML_TYPE_IQ3_XXS && Hidden == 2048;
+    constexpr int kStageRowBytes = kStageUp ? (k / D::kBlockElems) * D::kBlockBytes : 16;
+    constexpr int kStageChunks   = kStageRowBytes / 16;
     // Unprepared: the call's columns (slots / per_token), quantized, and their slice sums, sized
     // at launch.
     extern __shared__ __align__(16) std::int8_t decode_shared[];
@@ -1101,6 +1104,7 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
     auto* ds              = reinterpret_cast<half2*>(decode_shared + all_columns * k);
     auto* qsum            = reinterpret_cast<int*>(ds + all_columns * slices);
     __shared__ __align__(16) std::uint32_t table[kTable];
+    __shared__ __align__(16) uint4 stage_buf[kStageUp ? kUpWarps * 2 * kStageChunks : 1];
     __shared__ int pairs[kDecodeTokens], columns[kDecodeTokens], count, expert_shared;
     __shared__ float group[kDecodeTokens][kUpRows];
     if (p.zero != nullptr && blockIdx.y == 0) {
@@ -1175,45 +1179,103 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
                 for (int j = 0; j < T; ++j) { acc[pass][r][j] = 0.0f; }
             }
         }
-        // Every load is unconditional (rows and slices clamped into range) and only the sums
-        // are predicated, so nothing orders one pass's loads after another's products.
-#pragma unroll
-        for (int it = 0; it < kSliceIters; ++it) {
-            const bool live = lane + 32 * it < slices;
-            const int s     = min(lane + 32 * it, slices - 1);
-            int a[T][8], qs_sum[T];
-            float d[T], sum[T];
-#pragma unroll
-            for (int j = 0; j < T; ++j) {
-                if (j >= m_cols) { break; }
-                const int c     = c0 + min(j, m_cols - 1);
-                const int col   = prepared ? columns[c] : c;
-                const float2 dv = __half22float2(d_base[col * slices + s]);
-                d[j]            = dv.x;
-                sum[j]          = dv.y;
-                qs_sum[j]       = kT ? s_base[col * slices + s] : 0;
-                const auto* q   = reinterpret_cast<const int4*>(q_base + col * k + 32 * s);
-                const int4 v0 = q[0], v1 = q[1];
-                a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
-                a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
-            }
+        if constexpr (kStageUp) {
+            // IQ3_XXS hidden 2048: each row is 784 bytes, exactly 49 aligned 16-byte vectors. A
+            // warp stages its gate and up rows for the pass into shared memory with coalesced
+            // vector loads, then decodes every lane's slice from shared memory; the sums and their
+            // order are identical to the direct path below.
+            static_assert(kStageRowBytes % 16 == 0 && kStageRowBytes / D::kBlockBytes == k / D::kBlockElems);
+            std::uint8_t* warp_stage =
+                reinterpret_cast<std::uint8_t*>(stage_buf) + warp * 2 * kStageRowBytes;
 #pragma unroll
             for (int pass = 0; pass < kUpPasses; ++pass) {
                 const int row = min(row_begin + kUpWarps * pass + warp, p.rows - 1);
-                // Slice s of the row (a dead lane reads the last one).
-                const std::int64_t at = std::int64_t(row) * p.row_bytes +
-                                        std::int64_t(s / kPerBlock) * D::kBlockBytes;
-                Slice gate_slice, up_slice;
-                decode_slice<D>(first + at, s % kPerBlock, table, gate_slice);
-                decode_slice<D>(second + at, s % kPerBlock, table, up_slice);
+                const auto* gsrc = reinterpret_cast<const uint4*>(first + std::int64_t(row) * p.row_bytes);
+                const auto* usrc = reinterpret_cast<const uint4*>(second + std::int64_t(row) * p.row_bytes);
+                auto* gdst = reinterpret_cast<uint4*>(warp_stage);
+                auto* udst = reinterpret_cast<uint4*>(warp_stage + kStageRowBytes);
+                for (int c = lane; c < kStageChunks; c += 32) {
+                    gdst[c] = gsrc[c];
+                    udst[c] = usrc[c];
+                }
+                __syncwarp();
+#pragma unroll
+                for (int it = 0; it < kSliceIters; ++it) {
+                    const int s = lane + 32 * it;
+                    int a[T][8], qs_sum[T];
+                    float d[T], sum[T];
+#pragma unroll
+                    for (int j = 0; j < T; ++j) {
+                        if (j >= m_cols) { break; }
+                        const int c     = c0 + min(j, m_cols - 1);
+                        const int col   = prepared ? columns[c] : c;
+                        const float2 dv = __half22float2(d_base[col * slices + s]);
+                        d[j]            = dv.x;
+                        sum[j]          = dv.y;
+                        qs_sum[j]       = kT ? s_base[col * slices + s] : 0;
+                        const auto* q   = reinterpret_cast<const int4*>(q_base + col * k + 32 * s);
+                        const int4 v0 = q[0], v1 = q[1];
+                        a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
+                        a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
+                    }
+                    Slice gate_slice, up_slice;
+                    decode_slice<D>(warp_stage + std::int64_t(s / kPerBlock) * D::kBlockBytes,
+                                    s % kPerBlock, table, gate_slice);
+                    decode_slice<D>(warp_stage + kStageRowBytes +
+                                        std::int64_t(s / kPerBlock) * D::kBlockBytes,
+                                    s % kPerBlock, table, up_slice);
+#pragma unroll
+                    for (int j = 0; j < T; ++j) {
+                        if (j >= m_cols) { break; }
+                        const float g = dot_slice<D>(gate_slice, a[j], d[j], sum[j], qs_sum[j]);
+                        const float u = dot_slice<D>(up_slice, a[j], d[j], sum[j], qs_sum[j]);
+                        acc[pass][0][j] += g;
+                        acc[pass][1][j] += u;
+                    }
+                }
+                __syncwarp();
+            }
+        } else {
+            // Every load is unconditional (rows and slices clamped into range) and only the sums
+            // are predicated, so nothing orders one pass's loads after another's products.
+#pragma unroll
+            for (int it = 0; it < kSliceIters; ++it) {
+                const bool live = lane + 32 * it < slices;
+                const int s     = min(lane + 32 * it, slices - 1);
+                int a[T][8], qs_sum[T];
+                float d[T], sum[T];
 #pragma unroll
                 for (int j = 0; j < T; ++j) {
                     if (j >= m_cols) { break; }
-                    const float g = dot_slice<D>(gate_slice, a[j], d[j], sum[j], qs_sum[j]);
-                    const float u = dot_slice<D>(up_slice, a[j], d[j], sum[j], qs_sum[j]);
-                    if (live) {
-                        acc[pass][0][j] += g;
-                        acc[pass][1][j] += u;
+                    const int c     = c0 + min(j, m_cols - 1);
+                    const int col   = prepared ? columns[c] : c;
+                    const float2 dv = __half22float2(d_base[col * slices + s]);
+                    d[j]            = dv.x;
+                    sum[j]          = dv.y;
+                    qs_sum[j]       = kT ? s_base[col * slices + s] : 0;
+                    const auto* q   = reinterpret_cast<const int4*>(q_base + col * k + 32 * s);
+                    const int4 v0 = q[0], v1 = q[1];
+                    a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
+                    a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
+                }
+#pragma unroll
+                for (int pass = 0; pass < kUpPasses; ++pass) {
+                    const int row = min(row_begin + kUpWarps * pass + warp, p.rows - 1);
+                    // Slice s of the row (a dead lane reads the last one).
+                    const std::int64_t at = std::int64_t(row) * p.row_bytes +
+                                            std::int64_t(s / kPerBlock) * D::kBlockBytes;
+                    Slice gate_slice, up_slice;
+                    decode_slice<D>(first + at, s % kPerBlock, table, gate_slice);
+                    decode_slice<D>(second + at, s % kPerBlock, table, up_slice);
+#pragma unroll
+                    for (int j = 0; j < T; ++j) {
+                        if (j >= m_cols) { break; }
+                        const float g = dot_slice<D>(gate_slice, a[j], d[j], sum[j], qs_sum[j]);
+                        const float u = dot_slice<D>(up_slice, a[j], d[j], sum[j], qs_sum[j]);
+                        if (live) {
+                            acc[pass][0][j] += g;
+                            acc[pass][1][j] += u;
+                        }
                     }
                 }
             }
