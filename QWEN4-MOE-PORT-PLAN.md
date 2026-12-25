@@ -2368,3 +2368,22 @@ A/B（8092，q4c4，d6/f0.9/l8，prod=`130-g0afd1a17e`）：
   runtime **1.92 GiB**、free 769.1 MiB（lend 的 span 缓冲在 decode 期间计入专家缓存）。
 - 生产媒体后缀检查：首轮 `Red`（cache_n=916，74.7 tok/s）、第二轮 `cache_n=1826` / 90.1 tok/s；
   工作树干净。
+
+## 第四轮阶段 46：logits 宽平面尾部借给 expert cache（2026-12-25，已上线）
+
+继续沿用阶段 45 的 loan 机制：head rank 的 logits 平面按 max_logit_rows=256 分配
+（248320×256×2 ≈ 121 MiB），但 decode/verify 等窄 pass（tokens ≤ 8）最多只写前 8 列
+logits（约 3.8 MiB）。因此：
+- `ExpertCache::kMaxLoans` 6→7（`Ranges` 8→9 段、`Layer::lent` 7 槽），允许第 7 个 loan。
+- `grow_expert_cache` 把 logits 前 8 行之后的尾部（256 对齐、约 121 MiB）作为 loan 交给
+  cache：expert cache 3743→3879 MiB、workspace 935→845 MiB；wide pass（t>8）的
+  `place_pools(true)` 在写 logits 前 reclaim，decode/verify 时作为专家槽位。
+- 输出 SHA 全部一致；完整质量门逐题一致。
+
+A/B（8092，q4c4，d6/f0.9/l8，prod=`132-g82d3ba958`）：
+- 短上下文 2 轮：count **155.46 vs 154.16**（+0.8%）、prose2 **87.06 vs 86.59**（+0.5%）、
+  code **99.21 vs 98.40**（+0.8%）。
+- 101K：文本 marker 正确 60.5 tok/s；102.8K 媒体 `BLUE-FALCON-7391, red.` 正确、87.8 tok/s；
+  prefill 未见回退（TEXT prompt_ms 65.84s，MEDIA 67.06s）。
+- 完整质量门：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
+  HumanEval-30 **30/30**，与基线逐题一致。

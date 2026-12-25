@@ -4335,6 +4335,18 @@ struct Executor::Impl {
                 loans.push_back({.rank = 0, .base = span->p, .bytes = span->bytes});
             }
         }
+        // The wide rows of the logits plane are idle during a narrow pass (tokens <= 8, so at
+        // most 8 logit rows): lend the tail after the first 8 rows to the cache as slots too.
+        if (ranks[0].logits != nullptr) {
+            const std::uint64_t row_bytes = std::uint64_t(config.vocab_size) * 2;
+            const std::uint64_t keep      = round_up(row_bytes * kVectorTokens);
+            const std::uint64_t total     = round_up(row_bytes * max_logit_rows);
+            if (total > keep) {
+                loans.push_back({.rank = 0,
+                                 .base = static_cast<std::byte*>(ranks[0].logits) + keep,
+                                 .bytes = total - keep});
+            }
+        }
         if (!loans.empty()) {
             const auto lent = cache->lend(loans);
             for (std::size_t r = 0; r < lent.size(); ++r) {
