@@ -32,7 +32,7 @@ struct ExpertCache::Layer {
         std::byte* base     = nullptr;
         std::uint32_t count = 0;
     };
-    std::array<Block, 2> lent{};
+    std::array<Block, ExpertCache::kMaxLoans> lent{};
     std::vector<std::int32_t> slot_of;   // a held or pending expert's slot, else -1
     std::vector<std::int32_t> expert_of; // a slot's held or pending expert, else -1
     std::vector<std::int32_t> free_slots;
@@ -58,13 +58,20 @@ struct ExpertCache::Layer {
             return static_cast<std::byte*>(extra.p) + std::size_t(slot) * slot_bytes;
         }
         slot -= extra_slots;
-        if (slot >= std::int64_t(lent[0].count)) {
-            return lent[1].base + std::size_t(slot - lent[0].count) * slot_bytes;
+        for (const Block& block : lent) {
+            if (slot < std::int64_t(block.count)) {
+                return block.base + std::size_t(slot) * slot_bytes;
+            }
+            slot -= block.count;
         }
-        return lent[0].base + std::size_t(slot) * slot_bytes;
+        return nullptr;
     }
 
-    [[nodiscard]] std::uint32_t lent_end() const { return lent_first + lent[0].count + lent[1].count; }
+    [[nodiscard]] std::uint32_t lent_end() const {
+        std::uint32_t count = lent_first;
+        for (const Block& block : lent) { count += block.count; }
+        return count;
+    }
 
     [[nodiscard]] std::uint64_t offset(int k) const {
         return k == 0   ? 0
@@ -542,7 +549,11 @@ ExpertCache::Ranges ExpertCache::storage(std::size_t index) const {
         const auto begin = reinterpret_cast<std::uintptr_t>(lent.base);
         return std::pair<std::uintptr_t, std::uintptr_t>{begin, begin + std::uint64_t(lent.count) * layer.slot_bytes};
     };
-    return {range(layer.storage), range(layer.extra), block(layer.lent[0]), block(layer.lent[1])};
+    Ranges out{};
+    out[0] = range(layer.storage);
+    out[1] = range(layer.extra);
+    for (int k = 0; k < kMaxLoans; ++k) { out[std::size_t(2 + k)] = block(layer.lent[std::size_t(k)]); }
+    return out;
 }
 
 std::vector<std::uint64_t> ExpertCache::grow(std::span<const std::uint64_t> bytes_by_rank) {
@@ -606,7 +617,9 @@ std::vector<std::uint64_t> ExpertCache::lend(std::span<const Loan> loans) {
             throw std::invalid_argument("expert cache: a lent buffer needs a rank and bytes");
         }
         const std::size_t k = lent_by_rank[loan.rank]++;
-        if (k >= 2) { throw std::invalid_argument("expert cache: at most two lent buffers a rank"); }
+        if (k >= kMaxLoans) {
+            throw std::invalid_argument("expert cache: at most six lent buffers a rank");
+        }
         const auto it = on_rank.find(loan.rank);
         if (it == on_rank.end()) { continue; }
         // As grow shares: the same number of slots for every layer that is not full.
@@ -632,7 +645,9 @@ std::vector<std::uint64_t> ExpertCache::lend(std::span<const Loan> loans) {
             if (more[i] == 0) { continue; }
             const std::size_t index = members[i];
             Layer& layer            = layers_[index];
-            if (layer.lent[0].count + layer.lent[1].count == 0) { layer.lent_first = layer.slots; }
+            bool has_lent = false;
+            for (const Layer::Block& block : layer.lent) { has_lent = has_lent || block.count != 0; }
+            if (!has_lent) { layer.lent_first = layer.slots; }
             layer.lent[k] = {at, more[i]};
             at += std::size_t(more[i]) * layer.slot_bytes;
             // Taken after the cache's own free slots, which survive the next prompt.

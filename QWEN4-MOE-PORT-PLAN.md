@@ -2339,3 +2339,24 @@ A/B（8092，q4c4，d6/f0.9/l8，prod=`128-g70d11b4ad`，输出 SHA 全部一致
   runtime 2.01 GiB、free 751.3 MiB。
 - 生产媒体后缀检查：首轮 `Red`（cache_n=916，62.4 tok/s）、第二轮 `cache_n=1826` / 88.4 tok/s；
   工作树干净。
+
+## 第四轮阶段 45：prompt span 缓冲借给 expert cache（2026-12-25，已上线）
+
+动机：实测 decode 对 expert cache 容量高度敏感（auto 3653–3698 MiB 压到 3000 MiB 约 −8%、
+2000 MiB 约 −18%），而 prompt span 专用缓冲（span_stack、span_mixed、span_attn_y、span_y
+等约 172 MiB）只在 wide/prefill span 使用，decode/verify 期间空闲。沿用现有 slot_pools 的
+lend/reclaim/give_back 机制：
+- `ExpertCache` 支持每 rank 最多 6 个 lent buffer（原 2 个），`Layer::lent` 扩为 6 槽、
+  `Ranges` 扩为 8 段，slot_base/lent_end 改为通用循环；ExpertMisses 的 ranges 自动跟随。
+- `grow_expert_cache` 在 pool buffer 之后把 span_stack/span_mixed/span_attn_y/span_y 作为
+  额外 loan 交给 cache：decode/verify 时这些内存作为专家槽位（expert cache 3653→3788 MiB，
+  workspace 1025→935 MiB）；wide pass 的 `place_pools(true)` 先 reclaim 它们再写 span。
+- 输出 SHA 全部一致；完整质量门逐题一致。
+
+A/B（8092，q4c4，d6/f0.9/l8，prod=`130-g0afd1a17e`）：
+- 短上下文 2 轮：count **154.50 vs 153.00**（+1.0%）、prose2 **86.57 vs 86.04**（+0.6%）、
+  code **98.60 vs 97.82**（+0.8%）。
+- 101K：文本 marker 正确 58.8 tok/s；102.8K 媒体 `BLUE-FALCON-7391, red.` 正确、87.6 tok/s；
+  prefill 未见回退（TEXT prompt_ms 68.16s，MEDIA 67.49s）。
+- 完整质量门：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
+  HumanEval-30 **30/30**，与基线逐题一致。

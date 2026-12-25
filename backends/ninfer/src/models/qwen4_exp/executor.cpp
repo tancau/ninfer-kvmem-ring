@@ -4327,6 +4327,14 @@ struct Executor::Impl {
                 loans.push_back({.rank = r, .base = buffer.storage.p, .bytes = buffer.storage.bytes});
             }
         }
+        // The span buffers are unused between prompt spans: during decode and verification they
+        // hold expert slots, and a wide pass reclaims them before writing its span.
+        for (const DeviceBuffer* span :
+             {&span_stack, &span_mixed, &span_attn_y, &span_y}) {
+            if (span->p != nullptr && span->bytes != 0) {
+                loans.push_back({.rank = 0, .base = span->p, .bytes = span->bytes});
+            }
+        }
         if (!loans.empty()) {
             const auto lent = cache->lend(loans);
             for (std::size_t r = 0; r < lent.size(); ++r) {
