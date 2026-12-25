@@ -1543,6 +1543,9 @@ struct Executor::Impl {
         }
         const std::size_t tokens = rope_positions.size() / 3;
         std::vector<std::int32_t> columns(tokens, -1);
+        settle_routes();
+        forget_prefetches();
+        place_pools(true);
         RankBinding bind(device, 0);
         const DeviceSpan backing{vision_backing.p, vision_backing.bytes};
         const std::size_t h = config.hidden_size;
@@ -3401,7 +3404,11 @@ struct Executor::Impl {
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
-        place_pools(t > kVectorTokens);
+        bool media_prompt = false;
+        for (const Part& part : parts) {
+            media_prompt = media_prompt || !part.sequence->media_columns.empty();
+        }
+        place_pools(t > kVectorTokens || media_prompt);
         if (hybrid) { hybrid->begin(cancelled, !warming); }
         stage_inputs(parts, tokens);
         // Disk-resident experts need the host between a layer's routing and its experts, so their
@@ -4358,6 +4365,14 @@ struct Executor::Impl {
                                  .base = static_cast<std::byte*>(ranks[0].workspace->base()) +
                                          kPrefix,
                                  .bytes = capacity - kPrefix});
+            }
+        }
+        // The vision backing and merged embeddings are idle outside a media prompt's encode and
+        // prefill: set_media reclaims them before encoding, media prompt passes stay wide, and
+        // decode after retire_media lends them to the cache.
+        for (const DeviceBuffer* vision : {&vision_backing, &vision_embeddings}) {
+            if (vision->p != nullptr && vision->bytes != 0) {
+                loans.push_back({.rank = 0, .base = vision->p, .bytes = vision->bytes});
             }
         }
         if (!loans.empty()) {

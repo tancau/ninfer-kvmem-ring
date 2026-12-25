@@ -93,9 +93,9 @@ public:
     void seed(const std::vector<std::vector<std::uint64_t>>& counts);
     // Every route each layer's experts took since startup.
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
-    // The device memory of `layer`'s slots: its own block, grow's and its share of up to eight lent
+    // The device memory of `layer`'s slots: its own block, grow's and its share of up to ten lent
     // buffers (empty until then). A table entry inside any of them is a cached expert.
-    static constexpr int kMaxLoans = 8;
+    static constexpr int kMaxLoans = 10;
     using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 2 + kMaxLoans>;
     [[nodiscard]] Ranges storage(std::size_t layer) const;
     // Once startup's allocations are done: more slots for every layer that is not full, from

@@ -2420,3 +2420,23 @@ A/B（8092，q4c4，d6/f0.9/l8，prod=`134-g653c20cb1`）：
   runtime **1.61 GiB**、free 770.0 MiB。
 - 生产媒体后缀检查：首轮 `Red`（cache_n=916，83.5 tok/s）、第二轮 `cache_n=1826` / 88.5 tok/s；
   工作树干净。
+
+## 第四轮阶段 48：vision 缓冲借给 expert cache（2026-12-25，已上线）
+
+显存拆账显示 `vision_backing` 206.6 MiB + `vision_embeddings` 16.0 MiB 只在媒体请求
+`set_media` 编码与媒体 prompt 预填期间使用；文本/媒体请求的 decode 都不需要。因此：
+- `ExpertCache::kMaxLoans` 8→10（Ranges 10→12 段、lent 10 槽）。
+- `grow_expert_cache` 把 `vision_backing`/`vision_embeddings` 作为第 9/10 个 loan；
+  `set_media` 开始先 `settle_routes()/forget_prefetches()/place_pools(true)` 把 loan
+  reclaim 回来再编码；`pass` 的 wide 判定增加“仍有 media_columns 的序列”（保证短媒体
+  prompt 也不提前 give_back）；prompt 完成 `retire_media` 清空后，decode pass give_back，
+  vision 显存作为专家槽位。
+- 输出 SHA 一致；短媒体两轮 Red/Blue 正确；101K 文本/媒体 marker 正确；质量门逐题一致。
+
+A/B（8092，q4c4，d6/f0.9/l8，prod=`136-g18416e5d1`）：
+- 短上下文 2 轮：count **155.33 vs 153.16**（+1.4%）、prose2 **85.33 vs 85.04**（+0.3%）、
+  code **98.51 vs 97.36**（+1.2%）；expert cache 4059→4240 MiB、workspace 619→438 MiB。
+- 101K：文本 marker 正确 60.5 tok/s；102.8K 媒体 `BLUE-FALCON-7391, red.` 正确、82.6 tok/s；
+  短媒体两轮 `Red`/`Blue` 正确。
+- 完整质量门：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
+  HumanEval-30 **30/30**，与基线逐题一致。
