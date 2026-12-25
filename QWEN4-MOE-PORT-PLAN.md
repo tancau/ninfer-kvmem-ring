@@ -2331,3 +2331,11 @@ A/B（8092，q4c4，d6/f0.9/l8，prod=`128-g70d11b4ad`，输出 SHA 全部一致
 - 101K：文本 marker 正确 53.6 tok/s；102.8K 媒体 `BLUE-FALCON-7391, red.` 正确、78.9 tok/s。
 - 完整质量门：GSM8K **98/100**（misses 12/87）、MMLU **89/100**（同 11 道错题）、
   HumanEval-30 **30/30**，与基线逐题一致。
+
+上线验证（版本 `0.12.0-rtx3090+ssd-fork-20261130-130-g0afd1a17e`，提交 `0afd1a17e`）：
+- 干净重编；8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致；8092 无占用。
+- 启动：DFlash2 6 drafts；engine ready 19.9s；weights 3.72 GiB、state 1033 MiB、
+  workspace 1025 MiB、expert cache 3698 MiB；capacity KV 131,072 tokens、nvfp4、
+  runtime 2.01 GiB、free 751.3 MiB。
+- 生产媒体后缀检查：首轮 `Red`（cache_n=916，62.4 tok/s）、第二轮 `cache_n=1826` / 88.4 tok/s；
+  工作树干净。
