@@ -2448,3 +2448,46 @@ A/B（8092，q4c4，d6/f0.9/l8，prod=`136-g18416e5d1`）：
   runtime **1.44 GiB**、free 775.3 MiB。
 - 生产媒体后缀检查：首轮 `Red`（cache_n=916，73.1 tok/s）、第二轮 `cache_n=1826` / 89.0 tok/s；
   工作树干净。
+
+## 第四轮阶段 49：`ninfer-actkv-2.0` 自动 prefill chunk 评估（2026-12-27，否决，不合入）
+
+背景：用户同意有选择移植 `melis2023/ninfer-kvmem-actkv` tag `ninfer-actkv-2.0`
+（快照提交 `fe78b78`），优先评估自动 prefill chunk。对方实现：
+- 默认 `--prefill-chunk 0` 取 1024；显存紧时 `fit_prefill_chunk` 由 executor 收窄到
+  256（单序列）/128（多序列），依赖我们分支没有的 `kv_resident_when_short` 池规划；
+- 单序列且 `ExpertResidency::Device` 时才尝试 `kWidePrefillChunks{4096,2048}`
+  （`chunk_growth_bytes + snapshot + kWideChunkMargin(384 MiB)`）；本机生产是
+  `--expert-residency host` + `--expert-cache-mib auto`，宽档分支不会触发。
+
+在现有 `138-g5db04461e` 上用 8092 实测（q4c4、d6/f0.9/l8，生产同参数）：
+- 101K 未缓存文本预填（`long_context_dflash2.py`，LOGMODE=text）：
+  - `256`：68.18s / **1494.1 tok/s**（profile 轮 1447.3）；
+  - `512`：64.16s / **1587.7 tok/s**（+6.3%；profile 轮 1533.6，+6.0%）；
+  - `1024`：64.32s / **1583.9 tok/s**（与 512 持平，未再提速）。
+  - 显存：workspace 438→488→565 MiB（runtime 1.44→1.48→1.56 GiB）；
+    短 bench 同条件 expert cache 4149→4100 MiB（512）；长测试 1024 时
+    expert cache 4022 MiB、free 743.6 MiB。
+  - 长文本 26-token decode（样本小）：49.5 / 46.4 / 42.1 tok/s。
+- 短上下文 7 组交替 A/B（前 3 组 `bench-abc-*` + 追加 4 组 `bench-ab2-*`，
+  count/prose2/code）：
+  - 中位数：count 154.37→153.67（−0.45%）、prose2 84.35→83.94（−0.49%）、
+    code **95.84→93.70（−2.23%）**；
+  - 均值：count 154.07→153.49（−0.37%）、prose2 84.36→83.90（−0.54%）、
+    code 94.43→93.59（−0.89%，含 c256 一次 86.02 异常）；
+  - 前 3 组输出 SHA 逐场景一致；`512` 的 code 解码回退在 7 轮中持续存在。
+
+结论：**不合入自动 chunk 移植，也不改生产 `--prefill-chunk 256`**。对方自动逻辑在本机
+host-expert 12GB 配置下只会落回默认 1024（无宽档），而 1024 预填不比 512 快、workspace
+多 127 MiB 且 decode 更慢；512 虽有长预填 +6%，但 workspace +50 MiB、短上下文 decode
+（尤其 code −2.2%）回退，不满足“decode/显存不回退”门槛。完整移植
+`fit_prefill_chunk`/`chunk_growth_bytes` 需引入上游 `kv_resident_when_short` 池规划等
+大段结构改动，对本机无收益，故不做。未跑完整质量门（实验在 A/B 阶段否决）。
+
+本阶段无代码改动，工作树保持干净。收口验证（2026-12-27 00:07）：
+- 生产恢复：8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-138-g5db04461e`；8092 无占用。
+- 启动：DFlash2 6 drafts；engine ready 19.8s；weights 3.72 GiB、state 1033 MiB、
+  workspace 438 MiB、expert cache 4104 MiB；capacity KV 131,072 tokens、nvfp4、
+  runtime 1.44 GiB、free 703.5 MiB；context cache 1 active + 1 cached device states。
+- 生产媒体后缀检查：首轮 `Red`、第二轮答案含 `Blue` 且 `cache_n=1826`、86.1 tok/s；
+  工作树干净。
