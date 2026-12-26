@@ -2491,3 +2491,45 @@ host-expert 12GB 配置下只会落回默认 1024（无宽档），而 1024 预�
   runtime 1.44 GiB、free 703.5 MiB；context cache 1 active + 1 cached device states。
 - 生产媒体后缀检查：首轮 `Red`、第二轮答案含 `Blue` 且 `cache_n=1826`、86.1 tok/s；
   工作树干净。
+
+## 第四轮阶段 50：`--gdn-state-fp16` 接入 Qwen4Exp 评估（2026-12-27，质量门否决并回退）
+
+动机：阶段 49 对照 `ninfer-actkv-2.0` 时发现，`--gdn-state-fp16` 已在我们分支解析且
+Qwen3.5 路径消费，但 Qwen4Exp 路径完全忽略。上游 2.0 在 Qwen4Exp 中已支持该选项，且
+LinearAttentionStatePool/算子层已有 FP16 recurrent state 支持（含 replay/fold）。因此做
+最小接线：
+- `ExecutorOptions` 增加 `gdn_state_fp16`，core 从 `EngineOptions` 传入；
+- `allocate_gdn_pools` 按选项设 `recurrent_dtype = FP16`（默认仍 FP32）；
+- `run_gdn` 的 `ssm` 视图改用 `state.ssm.dtype` 而非硬编码 `DType::FP32`；
+- 磁盘缓存 `profile_name` 在开启时追加 `-gdn16`，避免与既有 FP32 StateImage 混淆。
+
+A/B（同一新二进制，4 组交替，8092，q4c4，d6/f0.9/l8）：
+- 显存：state **1033→1003 MiB**、runtime **1.44→1.41 GiB**、expert cache
+  **4149→4224 MiB**（+75 MiB；live state 减 30 MiB + snapshot 预留减半）。
+- 输出变化：count/prose2/code 的 content SHA 全部改变；count 输出长度 466→436；
+  prose2 因草稿接受率变化轮数 340→347。
+- 解码 TPS（受输出变化影响）：count 153.34→158.31（+3.2%）、code 96.98→99.39
+  （+2.5%）、prose2 84.91→83.45（−1.7%）；按轮延迟看 count 34.86→34.35 ms
+  （−1.5%）、prose 28.38→27.85 ms（−1.9%）、code 39.03→37.53 ms（−3.8%），
+  即算子/显存有真实小收益，但贪心输出发生漂移。
+
+完整质量门（`quality_dflash2_gdn16.py`，同基线配置）**三项全部失败**：
+- GSM8K **97/100**（基线 98/100）：除基线 misses #12/#87 外，新增 #16（230→170）；
+- MMLU **85/100**（基线 89/100）：基线 11 道错题仍在，另新增 #11/#51/#55/#69；
+- HumanEval **29/30**（基线 30/30）：HumanEval/129 FAIL（out=1024、tail 截断，
+  SyntaxError: unterminated triple-quoted string literal）。
+
+结论：**否决，不合入并回退**。上游文档的“27B 无 perplexity 变化”不能外推到本机
+Qwen4-35B-A3B IQ3_XXS + nvfp4 KV + DFlash2 的贪心路径；FP16 state 舍入会跨层/跨轮漂移
+并翻转约 4% MMLU 正确题与 HumanEval 长代码输出，超出可接受质量代价。已恢复三个源文件，
+删除 build id 缓存并基于 HEAD `9e4a70cd4` 干净重编（源码与阶段 48 的 `5db04461e` 相同，
+版本变为 `0.12.0-rtx3090+ssd-fork-20261130-140-g9e4a70cd4`）。
+
+收口验证（2026-12-27 00:31）：
+- 8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-140-g9e4a70cd4`；8092 无占用。
+- 启动：DFlash2 6 drafts；engine ready 20.4s；state 1033 MiB、workspace 438 MiB、
+  expert cache 4149 MiB；capacity KV 131,072 tokens、nvfp4、runtime 1.44 GiB、
+  free 777.8 MiB。
+- 生产媒体后缀检查：首轮 `Red`、第二轮答案含 `Blue`（`cache_n=916`），媒体路径正常；
+  工作树干净。
