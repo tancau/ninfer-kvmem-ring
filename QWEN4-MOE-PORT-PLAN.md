@@ -2533,3 +2533,70 @@ Qwen4-35B-A3B IQ3_XXS + nvfp4 KV + DFlash2 的贪心路径；FP16 state 舍入�
   free 777.8 MiB。
 - 生产媒体后缀检查：首轮 `Red`、第二轮答案含 `Blue`（`cache_n=916`），媒体路径正常；
   工作树干净。
+
+## 生产模型切换：Qwen4-35B-A3B Heretic-v3 去限制版（2026-12-29，已上线）
+
+按用户要求把生产模型换成去限制版本。选型对比后采用 OS-Software 的 Heretic-v3
+GSQ-RCO IQ3_XXS（只改 44 个投影张量，0/40 路由专家改动，MTP/vision/ngram 表保持上游），
+原因是同架构、同 GSQ-RCO 量化、同 15.54GB 档位，可直接复用现有 NInfer/DFlash2/Vision 链路。
+
+来源与校验（`OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF`，
+revision `a31d2884817f3a887bf3df014d9ac4106a287b18`，Apache-2.0）：
+- 模型分片 `Qwen4-35B-A3B-Uncensored-Heretic-v3-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+  15,537,914,144 B，SHA256 `f2fdd94c127873cd47c515b8b8308128ded47bd54f48775e4516400815996891`
+  （`I:\Bonsai-Project\qwen4-models\heretic-v3\`）；
+- `mmproj-Qwen4-35B-A3B-BF16.gguf` 902,822,144 B，SHA256
+  `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e`；
+- 复用既有 `I:\Bonsai-Project\qwen4-models\Qwen4-35B-A3B-ngram-Q8_0.gguf`（Q8_0）与
+  `C:\qwen4-artifacts\ngram.ninfer`，artifact 的 ngram 表摘要
+  `3d2a20b504be4f7fe9369e7b22da6a1634496acac504553609aeea327a0d9fa7` 与原生产完全一致；
+- 复用既有 RadixArk `Qwen4-35B-A3B-Dflash2`（`model.safetensors`/`config.json`），
+  以 `attach_dflash2.py --matrix-format q4_0 --codebook-format q4_0
+  --target-feature attention_read` 附加 81 个对象（222,431,744 B）。
+
+转换产物：
+- 基础 `.ninfer`：`I:\Bonsai-Project\qwen4-artifacts\heretic-v3\heretic-v3.ninfer`
+  （artifact `8a42385c128f4ba3b417830499229d27`，16,396,650,240 B，1188 objects，
+  recipe `qwen3_8_flash_next_gguf`，components text/ngram(descriptor)/vision/mtp，
+  MTP 取自分片内嵌 `blk.40`，转换耗时 441.4s；`--rows-per-chunk 65536`）；
+- 生产 artifact：`C:\qwen4-artifacts\heretic-v3-dflash2-q4c4.ninfer`
+  （artifact `75275e8a16f24b50a9dad8bfb6aea534`，16,619,114,752 B，SHA256
+  `a5f5cb6aef7b8ae7bc7541cb8d3d582914c2a8d9435f874e14d23715fad0faa0`，base 1188 +
+  dflash2 81 objects 校验通过）；
+- 新 profile：`C:\qwen4-artifacts\expert-profile-heretic-v3-dflash2-q4c4.bin`
+  （由质量门 230 个请求生成，45,489 B，生产启动时继续 `--expert-profile-out` 更新）；
+- 旧 artifact/profile 保留为回退；磁盘 KV 因 artifact id 变化自动使用新目录，旧目录保留。
+
+验收：
+- 冒烟（8092）：engine ready；state 1033 MiB、workspace 438 MiB、expert cache 4194 MiB、
+  runtime 1.44 GiB（与旧版同档）；DFlash2 接受率 count 89.2%、prose 19.9%、code 42.6%；
+  短媒体两轮 `Red`/`Blue` 正确。
+- 新权重质量基线（旧版权重为 GSM8K 98/100、MMLU 89/100、HumanEval 30/30）：
+  - GSM8K **98/100**，misses 变为 #12/#16（旧 #12/#87）；
+  - MMLU **86/100**，保留旧 11 道错题并新增 #37/#51/#69（共 14 错）；
+  - HumanEval **29/30**，HumanEval/129 在 1024 token 尾截断失败（旧版 30/30）。
+  去限制权重存在约 3pt MMLU 与 1 题 HumanEval 的代价，但满足去限制目标且未出现崩溃/乱码。
+- 旧/新 A/B（4 组交替，同二进制/同参数/各自 profile；输出内容不同所以同时记录轮延迟）：
+  - 显存完全一致：state 1033 MiB、workspace 438 MiB、expert cache 4149 MiB；
+  - count：新 175.22 vs 旧 148.64 tok/s（+17.9%；新输出 395 token vs 旧 466 token，
+    每轮 36.3 vs 36.0 ms 持平）；
+  - prose2：新 82.23 vs 旧 81.92（+0.4%；每轮 27.6 vs 27.5 ms）；
+  - code：新 86.21 vs 旧 93.57（−7.9%；每轮 43.7 vs 40.5 ms；接受 348/816 vs 350/810，
+    差异来自消融后路由/输出路径，后续可继续用 profile 优化）。
+- 长上下文（新模型 + 新 profile）：TEXT 101,870 token，marker 正确，prefill
+  **72.48s / 1405.5 tok/s**，decode 52.2 tok/s（旧基线约 68s / 1494 tok/s，同量级）；
+  MEDIA 102,775 token，`BLUE-FALCON-7391, red` 正确，prefill **71.58s / 1435.7 tok/s**，
+  decode 58.0 tok/s。文本/媒体长上下文功能与缓存链路正常。
+
+上线验证（2026-12-29 01:34）：
+- 已更新 `I:\Bonsai-Project\Bonsai-App\Start-Qwen4-Prod.ps1` 的 `$Model`/`$Profile`/
+  `$ProfileProd` 指向新 artifact/profile；旧脚本备份在临时目录
+  `Start-Qwen4-Prod.ps1.bak-heretic-v3-20261229`。
+- 8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-140-g9e4a70cd4`；8092 无占用。
+- 启动：artifact 名称 `Qwen4-35B-A3B-Heretic-v3 IQ3_XXS`；DFlash2 6 drafts；
+  engine ready 11.9s；weights 3.72 GiB、state 1033 MiB、workspace 438 MiB、
+  expert cache 4149 MiB；capacity KV 131,072 tokens、nvfp4、runtime 1.44 GiB、
+  free 787.1 MiB。
+- 生产媒体后缀检查：首轮 `Red`（`cache_n=0`），第二轮答案含 `Blue`
+  （`cache_n=916`，private_turn_closure），8080/8081/8082 链路正常；工作树干净。
