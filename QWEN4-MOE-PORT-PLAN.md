@@ -2600,3 +2600,90 @@ revision `a31d2884817f3a887bf3df014d9ac4106a287b18`，Apache-2.0）：
   free 787.1 MiB。
 - 生产媒体后缀检查：首轮 `Red`（`cache_n=0`），第二轮答案含 `Blue`
   （`cache_n=916`，private_turn_closure），8080/8081/8082 链路正常；工作树干净。
+
+## 阶段 51A：DFlash2 短草稿词表（2026-12-30，已合入并上线）
+
+按 `QWEN4-BASALT-BORROW-PLAN.md` 阶段 51A 借鉴 Basalt-Ampere 的 DFlash2 draft-vocabulary
+思路，实现 opt-in `--draft-vocab PATH`：提案头只读取并计算列出的 token 行 + 1,024 行上下文环，
+而不是完整 248,320 词表；目标模型 verify 路径不变。代码提交 `fffa19d9d`
+（`perf(qwen4): add DFlash2 draft-vocabulary shortlist`），干净重编版本
+`0.12.0-rtx3090+ssd-fork-20261130-144-gfffa19d9d`。
+
+实现：
+- 新增 `backends/ninfer/src/models/qwen4_exp/dflash_vocab.{h,cu}`：
+  `dflash_vocab_gather_rows` 从完整 Q6_K 输出头按 id gather 紧凑行；
+  `dflash_vocab_mask_rows` 把未启用的保留/上下文行 logits 置 `-inf`。
+- `executor.cpp` 新增短表构建（`build_dflash_shortlist`）：读入严格升序、唯一的 token id
+  列表，校验 `id < vocab`、单 piece GGUF-blocks 头、行字节 16B 对齐；复制 listed 行 +
+  1,024 行环（按 128 行对齐）到紧凑 Q6_K 头，保留完整头用于上下文行拷贝，并把紧凑头与
+  id/valid map 计入 workspace（`memory.ranks[head].workspace_bytes`）。
+- 上下文行：1,024 槽环形缓冲；`note_dflash_prompt` 采用 Basalt 语义取 prompt 末尾最多 768 个
+  未列出的 token，decode / commit / proposal 的 anchor 也记入环；每次 proposal 前
+  `sync_dflash_shortlist` 只把变化的行从完整头拷入紧凑头并同步 id/valid map。
+- `dflash2.{h,cpp}`：`DFlash2Operands` 增加 `head_ids` / `head_valid`；短表分支用 FP32 logits
+  `[head_rows, masks]`，`candidate_topk` 在短表行上选 16 候选，再经
+  `ops::proposal_remap_token_ids` 映射回全局 token id；selector 仍用完整 Q4_0 codebook（设备常驻
+  71.6 MiB）与原有验证路径。
+- CLI/选项：`--draft-vocab PATH`（`serve_options.cpp`、`engine_options.h`、
+  `qwen4_exp_core.cpp`、`executor.h`），必须配合 `--spec dflash2` 且 `--max-concurrency 1`；
+  默认关闭保持全词表路径。
+- 词表文件：
+  - `backends/ninfer/tools/draft-vocab/qwen4-mtp.txt`：Basalt-Ampere
+    `data/draft-vocab/qwen4-mtp.txt` 原样 24,000 ids，SHA256
+    `9a9b3b442b5019a22b8bc00c94fe7b77752af9fc5ec8917a5ddd7aa7a438033c`
+    （0..248076，严格升序；头注释说明仅由英文请求 + 编码代理会话频率选出，24,000 个 id 中
+    仅 3 个含汉字）。
+  - `backends/ninfer/tools/draft-vocab/qwen4-mtp-bilingual.txt`：为中文生产流量增补的
+    38,386 ids，SHA256 `1e547296bd1ce31713ae00316890e142b2985aca3dfb6134b75033b81f658221`：
+    24,000 英文/代理基础表 + 436 个中文标点/符号 id（CJK 标点、全角、中文引号/破折号/省略号，
+    去除与基础表重复）+ 13,950 个含汉字且 `id < 110000` 的常用汉字/词（去除重复）。
+    紧凑 head 为 39,424 行（38,386 + 1,024 环，向上取整到 128）Q6_K，约 63.2 MiB。
+
+验证（8092，生产同参 d6/floor0.9/lookup8 + 对应词表，RTX 3060 12GB；
+统一 4 组交替短上下文 / 2 轮中文交替 / 完整质量门 / 长上下文）：
+- 先验证 Basalt 原始 24K 英文表（4 组交替）：count 175.82→184.01（+4.7%）、prose2
+  82.84→90.12（+8.8%）、code 92.35→92.29（-0.1%）；但中文 3 题显示明显回退：纯 DFlash2
+  77.9→68.4 tok/s（接受率 22.5%→17.0%）、第二题 81.6→74.8（24.6%→18.3%），原因即 24K 表
+  几乎不含中文 token（中文内容 token listed 覆盖仅 42.5%）。因此保留上游原表不改，新增
+  双语表用于生产。
+- 最终双语表（干净构建源，4 组交替 base→voc）：
+  - count：179.34→**189.53 tok/s（+5.7%）**，content SHA 一致（`82e6d06d`），中位 179.99→189.37；
+  - prose2：84.90→**92.76 tok/s（+9.3%）**；base 输出 768 `output_limit`（SHA `28418ed5`），
+    短表输出 758 `stop_token`（`871227a5`）——floor 0.9 下验证宽度变化导致提前 10 token EOS；
+    同配置 `--draft-min-p 0` 对照时 prose SHA 与 base 完全一致（`28418ed5`）；
+  - code：94.83→**95.54 tok/s（+0.7%）**，SHA 一致（`2c39ad8b`）；
+  - 显存：state 1033 MiB 不变，workspace 438→**502 MiB（+64）**，runtime 1.44→**1.50 GiB**，
+    expert cache auto 约 4176–4221 MiB（baseline 4240–4285）。
+- 中文 3 题（2 轮交替，最终双语表）：第一题纯 DFlash2 77.2→**80.3 tok/s（+4.0%）**，
+  接受率 22.5%→22.9%；第二题 mixed wall 3.64/3.63→3.47/3.46s（decode 77.3→81.7）；
+  第三题一轮 82.05→82.6、另一轮受瞬时 GPU 抖动为 67.4（accepted 与输出均完全相同）；
+  三题 content/reasoning SHA 全部与 base 一致。
+- 完整质量门（最终双语表，`quality_heretic_dv.py`，230 请求）与 Heretic-v3 基线**逐题一致**：
+  - GSM8K **98/100**，misses 仍为 #12/#16；
+  - MMLU **86/100**，仍为同样的 14 道错题（#7/#10/#24/#27/#34/#37/#40/#47/#51/#62/#63/#69/#89/#92）；
+  - HumanEval **29/30**，仍仅 HumanEval/129 在 1024 token 截断失败。
+- 长上下文（最终双语表）：
+  - TEXT 101,870 token：marker 正确，prefill **68.30s / 1491.4 tok/s**（基线 72.48s / 1405.5），
+    decode 51.9（基线 52.2），DFlash2 accepted 17/48（35.4%）；
+  - MEDIA 102,775 token：marker 正确 + `Red` 正确，prefill **69.90s / 1470.2 tok/s**
+    （基线 71.58s / 1435.7），decode **60.8**（基线 58.0），accepted 24/96（25.0%）；
+  - TOOL 109,977 token（25 个工具 schema + 长 archive，max_tokens 512）：正确返回
+    `tool_calls` 1 个 `lookup_entry({"entry_number":2450})`；短表 prefill 74.90s/1468.3 tok/s、
+    decode **47.0 tok/s**（baseline 同请求 75.01s/1466.1、45.5 tok/s，均为 24 轮 accepted 30/144，
+    53 output tokens），首轮短表曾测得 24.4 tok/s 的瞬态低值，复跑即恢复 47.0。
+- 结论：**通过并合入**。相对严格“输出 SHA 不变”门，count/code 与中文三题 SHA 全一致，
+  质量门 230 题逐题一致；仅 prose2 长文本在 floor 0.9 下因验证宽度变化提前 stop（10 token），
+  已记录该数值行为，`min-p 0` 对照可完全复现基线 SHA。
+
+上线（2026-12-30 01:06，干净重编后）：
+- 已更新 `I:\Bonsai-Project\Bonsai-App\Start-Qwen4-Prod.ps1`：新增 `$DraftVocab`、存在性检查与
+  `--draft-vocab $DraftVocab` 参数；备份在
+  `C:\Users\Administrator\AppData\Local\Temp\opencode\qwen4-link\Start-Qwen4-Prod.ps1.bak-51a-20261230`。
+- 8082/8081/8080 全部 HTTP **200**；8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-144-gfffa19d9d`；8080 `/` 与 `/v1/models` 200；8092 空闲。
+- 启动日志：`Qwen4 DFlash2 draft vocabulary: 38386 listed tokens + 1024 context rows; head reads
+  39424 of 248320 rows (63.2 MiB compact GGUF head)`；DFlash2 6 drafts；state 1033 MiB、
+  workspace 502 MiB、expert cache 4176 MiB、runtime 1.50 GiB、free 735.5 MiB；KV 131,072 tokens nvfp4。
+- 生产媒体后缀验证：首轮响应以 `Red` 结尾（`...The color is red.Red`），第二轮以 `Blue` 结尾
+  （`...The answer should be one word: Blue.Blue`）；第二轮 `cache_n=916/1850`
+  （private_turn_closure），媒体链路正常。工作树干净。
