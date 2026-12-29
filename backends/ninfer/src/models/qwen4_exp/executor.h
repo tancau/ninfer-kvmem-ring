@@ -35,6 +35,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace ninfer::models::qwen4_exp {
@@ -78,6 +79,11 @@ struct ExecutorOptions {
     // The drafts come from the DFlash2 drafter the model was loaded with (one masked block over
     // a context ring of the target's features) instead of the MTP block.
     bool dflash2 = false;
+    // Optional DFlash2 draft-vocabulary shortlist file (token ids, whitespace separated, one per
+    // token or line; # comments): the proposer scores only those rows plus a 1,024-token context
+    // ring instead of the whole output head. Empty keeps the full head. Requires dflash2 and one
+    // sequence.
+    std::string draft_vocab;
     // Absolute greedy-draft probability floor; zero disables confidence computation.
     float draft_min_p = 0;
     // YaRN past the model's native window (a factor above one), for the sparse-attention layers'

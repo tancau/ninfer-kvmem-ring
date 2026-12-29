@@ -67,6 +67,9 @@ struct SpeculativeOptions {
     // its query instead of the whole history; target verification keeps full attention, so the
     // committed tokens do not depend on it. Zero reads the whole history.
     std::uint32_t mtp_attention_window = 0;
+    // Qwen4 DFlash2 only: token-id shortlist file for the proposer's head (see docs); empty keeps
+    // the whole vocabulary. Greedy output is unchanged because the target verifies every draft.
+    std::string draft_vocab;
     // The backend was left to the Engine (no --spec): a MoE model with host or disk experts whose
     // artifact carries its MTP block or assistant (Qwen3.8-Flash-Next, Gemma 4) drafts with it,
     // kAutomaticDraftTokens a round, since a verification window's routes share the layer's

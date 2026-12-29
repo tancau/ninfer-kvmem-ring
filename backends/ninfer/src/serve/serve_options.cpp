@@ -413,6 +413,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --draft-tokens N              drafts per round, 1..15\n"
            "  --draft-min-p P              Flash-Next MTP confidence floor, 0..1 (default 0;\n"
            "                                0.5 when the engine chooses MTP)\n"
+           "  --draft-vocab PATH           Qwen4 DFlash2: score only the listed token ids plus a\n"
+           "                                1,024-token context ring for drafts (file: whitespace\n"
+           "                                separated ids, # comments); greedy output unchanged\n"
            "  --lm-head-draft               draft with the optimized proposal head, which\n"
            "                                the artifact must store (the default when it does)\n"
            "  --full-draft-head             draft with the full output head even when the\n"
@@ -1259,6 +1262,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (arg == "--draft-min-p") {
             options.speculative.draft_min_p =
                 parse_float_in(require_value("--draft-min-p"), "draft-min-p", 0.0F, 1.0F);
+            continue;
+        }
+        if (arg == "--draft-vocab") {
+            options.speculative.draft_vocab = require_value("--draft-vocab");
             continue;
         }
         if (arg == "--ngram-draft-tokens") {

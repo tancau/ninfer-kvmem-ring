@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/nvtx.h"
+#include "models/qwen4_exp/dflash_vocab.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/embedding.h"
@@ -12,6 +13,7 @@
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/sliding_window_attention.h"
+#include "ninfer/ops/speculative_round.h"
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +77,16 @@ DFlash2Drafter::DFlash2Drafter(DFlash2Operands operands, const DFlash2Config& co
     }
     require(domain_ >= kCandidates && domain_ <= vocab_ && head_ != nullptr,
             "the head and its vocabulary");
+    const bool shortlisted = p_.head_ids.data != nullptr || p_.head_valid.data != nullptr;
+    if (shortlisted) {
+        require(p_.head_ids.data != nullptr && p_.head_valid.data != nullptr &&
+                    p_.head_ids.dtype == DType::I32 && p_.head_valid.dtype == DType::I32 &&
+                    p_.head_ids.ne[0] >= kCandidates && p_.head_ids.ne[0] <= vocab_ &&
+                    p_.head_valid.ne[0] == p_.head_ids.ne[0] && p_.head_ids.ne[1] == 1 &&
+                    p_.head_ids.ne[2] == 1 && p_.head_ids.ne[3] == 1 && p_.head_valid.ne[1] == 1 &&
+                    p_.head_valid.ne[2] == 1 && p_.head_valid.ne[3] == 1,
+                "the head shortlist must be I32 [S] row ids and valid flags with 16 <= S <= vocab");
+    }
 }
 
 void DFlash2Drafter::materialize(const DFlash2ContextCall& call, WorkspaceArena& work,
@@ -228,12 +240,27 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
                                  std::size_t(w) * h * 2, std::size_t(k) * h * 2, std::size_t(b),
                                  cudaMemcpyDeviceToDevice, stream));
     Tensor scores = work.alloc(DType::FP32, {kCandidates, k, b});
+    const bool shortlisted = p_.head_ids.data != nullptr;
+    const std::int32_t head_rows = shortlisted ? p_.head_ids.ne[0] : vocab_;
     {
         auto head_scope = work.scope();
-        Tensor logits   = work.alloc(DType::BF16, {vocab_, masks});
+        Tensor logits =
+            work.alloc(shortlisted ? DType::FP32 : DType::BF16, {head_rows, masks});
         head_(hidden, logits, work, stream);
+        if (shortlisted) {
+            dflash_vocab_mask_rows(static_cast<float*>(logits.data),
+                                   static_cast<const std::int32_t*>(p_.head_valid.data), head_rows,
+                                   masks, stream);
+        }
         Tensor candidates = call.candidates;
-        ops::candidate_topk(logits, domain_, candidates, scores, work, stream);
+        ops::candidate_topk(logits, shortlisted ? head_rows : domain_, candidates, scores, work,
+                            stream);
+        if (shortlisted) {
+            Tensor every = candidates.view({kCandidates * masks});
+            ops::proposal_remap_token_ids(every,
+                                          static_cast<const std::int32_t*>(p_.head_ids.data),
+                                          head_rows, stream);
+        }
     }
     Tensor projected = work.alloc(DType::BF16, {rank, k, b});
     {

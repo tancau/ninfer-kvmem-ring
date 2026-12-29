@@ -38,6 +38,10 @@ struct DFlash2Operands {
     ops::SingleProjectionWeight feature_projection, selector_projection;
     Weight predecessor_codebook, successor_codebook; // GGUF Q4_0 or BF16 [vocab, 256]
     Weight embedding;                                // the text model's token rows
+    // Optional draft-vocabulary shortlist (--draft-vocab): I32 [S] head row -> token id and
+    // I32 [S] valid flags (0 = masked -inf). The head writes S rows instead of the whole
+    // vocabulary; candidates are remapped through head_ids before the unchanged selector.
+    Tensor head_ids, head_valid;
     std::vector<DFlash2LayerOperands> layers;
 };
 

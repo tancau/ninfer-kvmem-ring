@@ -197,6 +197,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("--spec dflash2 drafts 1 to 7 tokens a round: the drafter "
                                     "predicts blocks of 8 positions");
     }
+    if (!speculative.draft_vocab.empty() && !dflash2) {
+        throw std::invalid_argument("--draft-vocab requires --spec dflash2");
+    }
+    if (!speculative.draft_vocab.empty() && options.max_concurrency != 1) {
+        throw std::invalid_argument("--draft-vocab supports one sequence (--max-concurrency 1)");
+    }
     if (!drafts && speculative.ngram_draft_tokens != 0) {
         throw std::invalid_argument("n-gram copy proposals are not available for "
                                     "Qwen3.8-Flash-Next");
@@ -324,6 +330,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.draft_tokens    = drafts ? speculative.draft_tokens : 0;
     executor.dflash2         = dflash2;
     executor.draft_min_p     = speculative.draft_min_p;
+    executor.draft_vocab     = speculative.draft_vocab;
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
     // reaches every rotation this model makes (sparse attention, its indexer, the MTP block);
     // linear position interpolation is refused.

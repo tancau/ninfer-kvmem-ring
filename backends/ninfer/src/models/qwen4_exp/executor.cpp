@@ -12,6 +12,7 @@
 #include "core/weight_view.h"
 #include "ninfer/ops/target_logprobs.h"
 #include "models/qwen4_exp/dflash2.h"
+#include "models/qwen4_exp/dflash_vocab.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_draft_prefetch.h"
 #include "models/expert_profile.h"
@@ -47,10 +48,12 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <numeric>
 #include <optional>
@@ -84,6 +87,44 @@ constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
 constexpr std::uint64_t kSlotTail = 256;
 
 std::uint64_t round_up(std::uint64_t value) { return (value + kAlign - 1) / kAlign * kAlign; }
+
+// The DFlash2 draft-vocabulary shortlist file: whitespace-separated token ids with optional
+// '#' line comments (Basalt's qwen4-mtp.txt form). Ids must be non-negative, strictly ascending
+// and unique; the caller checks them against the model's public vocabulary.
+std::vector<std::int32_t> read_draft_vocab_file(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) { throw std::invalid_argument("qwen4_exp: --draft-vocab cannot open " + path); }
+    std::vector<std::int32_t> ids;
+    std::string line;
+    std::size_t number = 0;
+    while (std::getline(in, line)) {
+        ++number;
+        auto at = line.find_first_not_of(" \t\r\n");
+        if (at == std::string::npos || line[at] == '#') { continue; }
+        const char* p   = line.data() + at;
+        const char* end = line.data() + line.size();
+        while (p < end) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { ++p; }
+            if (p >= end || *p == '#') { break; }
+            std::int32_t value = 0;
+            const auto parsed  = std::from_chars(p, end, value);
+            if (parsed.ec != std::errc{} || parsed.ptr == p || value < 0) {
+                throw std::invalid_argument("qwen4_exp: --draft-vocab has an invalid token id on "
+                                            "line " + std::to_string(number) + " of " + path);
+            }
+            if (!ids.empty() && value <= ids.back()) {
+                throw std::invalid_argument("qwen4_exp: --draft-vocab token ids must be strictly "
+                                            "ascending and unique (" + path + ")");
+            }
+            ids.push_back(value);
+            p = parsed.ptr;
+        }
+    }
+    if (ids.size() < 16) {
+        throw std::invalid_argument("qwen4_exp: --draft-vocab needs at least 16 token ids");
+    }
+    return ids;
+}
 
 // A logical projection's output rows, from one or more native operands: contiguous runs of one
 // parent are fused into one operand, other parts write their rows separately.
@@ -727,6 +768,22 @@ struct Executor::Impl {
     // The CUDA Graphs of one sequence's DFlash2 calls (dflash2_replay): a proposal per block
     // width, a context call per run length.
     std::array<PassGraphs, 17> dflash2_proposals, dflash2_contexts;
+    // Optional DFlash2 draft-vocabulary shortlist (options.draft_vocab): a compact copy of the
+    // head's selected rows (listed token ids followed by a 1,024-token context ring), with the
+    // device row -> token id and validity maps the proposer masks and remaps through. The full
+    // head stays where it is; only listed/context rows are copied into dflash_short_head.
+    bool dflash_shortlist                  = false;
+    std::uint32_t dflash_listed            = 0;
+    std::uint32_t dflash_head_rows         = 0;
+    std::size_t dflash_head_row_bytes      = 0;
+    const void* dflash_full_head_qdata     = nullptr;
+    DeviceBuffer dflash_short_head, dflash_head_ids, dflash_head_valid;
+    std::vector<std::int32_t> dflash_head_ids_host, dflash_head_valid_host;
+    std::vector<std::uint8_t> dflash_token_state; // 0 unlisted, 1 listed, 2 context, 3 pending
+    std::vector<std::int32_t> dflash_context_ring;
+    std::uint64_t dflash_ring_at = 0;
+    std::vector<std::int32_t> dflash_row_pending; // head row -> token awaiting copy, or -1
+    bool dflash_map_dirty = false;
     std::uint32_t pages          = 0; // KV pages per sequence and attention layer
     PagedKVStorageLayout kv_layout;   // the planes of every sparse-attention layer's KV
     std::uint32_t pooled_slots   = 0; // indexer blocks per sequence and attention layer
@@ -869,6 +926,10 @@ struct Executor::Impl {
         }
         if (options.dflash2 && options.draft_tokens == 0) {
             throw std::invalid_argument("qwen4_exp: the DFlash2 drafter needs draft_tokens");
+        }
+        if (!options.draft_vocab.empty() && (!options.dflash2 || options.sequences != 1)) {
+            throw std::invalid_argument(
+                "qwen4_exp: --draft-vocab needs the DFlash2 drafter and one sequence");
         }
         if (options.draft_tokens > 0) {
             if (options.dflash2 && !model.dflash2_weights()) {
@@ -1863,6 +1924,174 @@ struct Executor::Impl {
                                               sequences.size() * sequences.front().mtp.tail.bytes;
     }
 
+    // Builds the optional DFlash2 draft-vocabulary shortlist (options.draft_vocab): copies the
+    // listed token rows of the GGUF output head into a compact head Weight (listed tokens + 1,024
+    // context rows) and retargets `dflash2_head` for proposals; `dflash2->propose` masks unused
+    // rows and remaps candidate row ids through `head_ids` before the unchanged selector.
+    void build_dflash_shortlist() {
+        if (options.draft_vocab.empty()) { return; }
+        const std::vector<std::int32_t> ids = read_draft_vocab_file(options.draft_vocab);
+        for (const std::int32_t id : ids) {
+            if (id >= domain) {
+                throw std::invalid_argument("qwen4_exp: --draft-vocab token id " +
+                                            std::to_string(id) +
+                                            " is outside the public vocabulary");
+            }
+        }
+        if (dflash2_head.pieces.size() != 1) {
+            throw std::invalid_argument("qwen4_exp: --draft-vocab needs a single-piece output head");
+        }
+        auto& piece       = dflash2_head.pieces.front();
+        const Weight full = piece.weight.weight;
+        if (!is_gguf(full.qtype) || full.layout != QuantLayout::GgufBlocks) {
+            throw std::invalid_argument("qwen4_exp: --draft-vocab needs a GGUF-blocks output head");
+        }
+        const GgufBlockShape shape = gguf_block_shape(full.qtype);
+        if (shape.elements <= 0 || full.k <= 0 || full.k % shape.elements != 0) {
+            throw std::invalid_argument("qwen4_exp: --draft-vocab output head has an invalid k");
+        }
+        const std::size_t row_bytes =
+            std::size_t(full.k / shape.elements) * std::size_t(shape.bytes);
+        if (row_bytes == 0 || row_bytes % 16 != 0) {
+            throw std::invalid_argument(
+                "qwen4_exp: --draft-vocab head rows must be 16-byte aligned");
+        }
+        constexpr std::uint32_t kContextRows = 1024;
+        const std::uint64_t raw_rows = std::uint64_t(ids.size()) + kContextRows;
+        const std::uint32_t head_rows =
+            static_cast<std::uint32_t>((raw_rows + 127U) / 128U * 128U);
+        if (head_rows > config.vocab_size) {
+            throw std::invalid_argument("qwen4_exp: --draft-vocab shortlist exceeds the vocabulary");
+        }
+        const std::size_t head       = model.head_rank();
+        const cudaStream_t stream    = ranks[head].stream;
+        const std::size_t head_bytes = std::size_t(head_rows) * row_bytes;
+        dflash_short_head = DeviceBuffer(head_bytes);
+        dflash_short_head.fill(0);
+        dflash_head_ids     = DeviceBuffer(std::size_t(head_rows) * sizeof(std::int32_t));
+        dflash_head_valid   = DeviceBuffer(std::size_t(head_rows) * sizeof(std::int32_t));
+        dflash_head_ids_host.assign(head_rows, 0);
+        dflash_head_valid_host.assign(head_rows, 0);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            dflash_head_ids_host[i]   = ids[i];
+            dflash_head_valid_host[i] = 1;
+        }
+        dflash_head_ids.copy_from_host(dflash_head_ids_host.data(),
+                                       dflash_head_ids_host.size() * sizeof(std::int32_t));
+        dflash_head_valid.copy_from_host(dflash_head_valid_host.data(),
+                                         dflash_head_valid_host.size() * sizeof(std::int32_t));
+        dflash_listed         = static_cast<std::uint32_t>(ids.size());
+        dflash_head_rows      = head_rows;
+        dflash_head_row_bytes = row_bytes;
+        dflash_full_head_qdata = full.qdata;
+        dflash_token_state.assign(static_cast<std::size_t>(domain), 0);
+        for (const std::int32_t id : ids) {
+            dflash_token_state[static_cast<std::size_t>(id)] = 1;
+        }
+        dflash_context_ring.assign(kContextRows, -1);
+        dflash_ring_at = 0;
+        dflash_row_pending.assign(head_rows, -1);
+        dflash_map_dirty = false;
+        dflash_vocab_gather_rows(dflash_short_head.p, full.qdata,
+                                 static_cast<const std::int32_t*>(dflash_head_ids.p),
+                                 static_cast<std::int32_t>(ids.size()), row_bytes, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        Weight short_weight       = full;
+        short_weight.payload      = dflash_short_head.p;
+        short_weight.payload_bytes = head_bytes;
+        short_weight.qdata        = dflash_short_head.p;
+        short_weight.n            = short_weight.shape[0] = short_weight.padded_shape[0] =
+            static_cast<std::int32_t>(head_rows);
+        piece.weight.weight = short_weight;
+        piece.rows          = static_cast<std::int32_t>(head_rows);
+        dflash2_head.rows   = static_cast<std::int32_t>(head_rows);
+        dflash2_operands->head_ids =
+            Tensor(dflash_head_ids.p, DType::I32, {static_cast<std::int32_t>(head_rows)});
+        dflash2_operands->head_valid =
+            Tensor(dflash_head_valid.p, DType::I32, {static_cast<std::int32_t>(head_rows)});
+        dflash_shortlist = true;
+        memory.ranks[head].workspace_bytes +=
+            dflash_short_head.bytes + dflash_head_ids.bytes + dflash_head_valid.bytes;
+        std::fprintf(stderr,
+                     "Qwen4 DFlash2 draft vocabulary: %u listed tokens + %u context rows; head "
+                     "reads %u of %d rows (%.1f MiB compact GGUF head)\n",
+                     dflash_listed, kContextRows, head_rows, config.vocab_size,
+                     double(head_bytes) / 1048576.0);
+    }
+
+    // Records an unlisted token in the draft vocabulary's context ring (oldest row replaced).
+    void note_dflash_token(std::int32_t token) {
+        if (!dflash_shortlist || token < 0 ||
+            std::size_t(token) >= dflash_token_state.size()) {
+            return;
+        }
+        if (dflash_token_state[std::size_t(token)] != 0) { return; }
+        const std::size_t slot = std::size_t(dflash_ring_at % dflash_context_ring.size());
+        const std::int32_t old = dflash_context_ring[slot];
+        if (old >= 0) { dflash_token_state[std::size_t(old)] = 0; }
+        dflash_context_ring[slot]             = token;
+        dflash_token_state[std::size_t(token)] = 2;
+        ++dflash_ring_at;
+        const std::size_t row       = std::size_t(dflash_listed) + slot;
+        dflash_head_ids_host[row]   = token;
+        dflash_head_valid_host[row] = 1;
+        dflash_row_pending[row]     = token;
+        dflash_map_dirty            = true;
+    }
+
+    // Notes the latest up to 768 tokens of a prompt that are neither listed nor in the context
+    // ring, in prompt order, with a 1,024-row ring as in Basalt.
+    void note_dflash_prompt(std::span<const std::int32_t> tokens) {
+        if (!dflash_shortlist || tokens.empty()) { return; }
+        constexpr std::size_t kPromptRows = 768;
+        std::vector<std::int32_t> take;
+        take.reserve(std::min(tokens.size(), kPromptRows));
+        for (std::size_t i = tokens.size(); i-- > 0 && take.size() < kPromptRows;) {
+            const std::int32_t token = tokens[i];
+            if (token < 0 || std::size_t(token) >= dflash_token_state.size() ||
+                dflash_token_state[std::size_t(token)] != 0) {
+                continue;
+            }
+            dflash_token_state[std::size_t(token)] = 3;
+            take.push_back(token);
+        }
+        for (const std::int32_t token : take) { dflash_token_state[std::size_t(token)] = 0; }
+        for (auto it = take.rbegin(); it != take.rend(); ++it) { note_dflash_token(*it); }
+    }
+
+    void note_dflash_tokens(std::span<const std::int32_t> tokens) {
+        if (!dflash_shortlist) { return; }
+        for (const std::int32_t token : tokens) { note_dflash_token(token); }
+    }
+
+    // Publishes context-ring updates before the next DFlash2 proposal: copies the pending rows
+    // from the full head into the compact head on `stream`, then refreshes the device id/valid
+    // maps. Many prompt tokens may have reused one ring slot; only its final token is copied.
+    void sync_dflash_shortlist(cudaStream_t stream) {
+        if (!dflash_shortlist || !dflash_map_dirty) { return; }
+        const std::size_t first = dflash_listed;
+        const std::size_t end   = std::min<std::size_t>(
+            std::size_t(dflash_head_rows), std::size_t(dflash_listed) + dflash_context_ring.size());
+        bool copied = false;
+        for (std::size_t row = first; row < end; ++row) {
+            const std::int32_t token = dflash_row_pending[row];
+            if (token < 0) { continue; }
+            CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<std::byte*>(dflash_short_head.p) + row * dflash_head_row_bytes,
+                static_cast<const std::byte*>(dflash_full_head_qdata) +
+                    std::size_t(token) * dflash_head_row_bytes,
+                dflash_head_row_bytes, cudaMemcpyDefault, stream));
+            dflash_row_pending[row] = -1;
+            copied                  = true;
+        }
+        if (copied) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
+        dflash_head_ids.copy_from_host(dflash_head_ids_host.data(),
+                                       dflash_head_ids_host.size() * sizeof(std::int32_t));
+        dflash_head_valid.copy_from_host(dflash_head_valid_host.data(),
+                                         dflash_head_valid_host.size() * sizeof(std::int32_t));
+        dflash_map_dirty = false;
+    }
+
     // Bytes of one region of the DFlash2 operands that holds `count` words.
     [[nodiscard]] static std::size_t io_region(std::size_t count) { return round_up(count * 4); }
 
@@ -1873,6 +2102,7 @@ struct Executor::Impl {
         const DFlash2Config& c = *model.dflash2_config();
         const std::size_t head = model.head_rank();
         RankBinding bind(device, head);
+        build_dflash_shortlist();
         const std::size_t s    = options.sequences;
         const std::size_t k    = options.draft_tokens;
         const std::size_t w    = verify_width;
@@ -4014,6 +4244,7 @@ struct Executor::Impl {
             std::fflush(stderr);
         }
         rank.stack = own_stack;
+        note_dflash_prompt(tokens);
     }
 
     // Tokens one prompt call may take: a span with spans on, else a chunk.
@@ -4070,6 +4301,7 @@ struct Executor::Impl {
             mtp_catch_up(std::span(&committed, 1));
         }
         retire_media(sequence);
+        note_dflash_prompt(tokens);
     }
 
     // Whether forward_branches() runs: every sparse-attention layer keeps its KV on the device.
@@ -4238,6 +4470,7 @@ struct Executor::Impl {
         }
         capture = {};
         if (dflash2) { dflash2_context(runs, features.p, 1); }
+        note_dflash_tokens(tokens);
         if (mtp) { mtp_catch_up(committed); }
     }
 
@@ -4521,6 +4754,10 @@ struct Executor::Impl {
                        std::span<std::uint32_t> extents, std::size_t k) {
         RankBinding bind(device, model.head_rank());
         RankState& rank        = ranks[model.head_rank()];
+        // The proposal drafts after its anchors: they are part of the conversation too, so a token
+        // the list lacks takes a context row before the head reads the map (as Basalt's send does).
+        note_dflash_tokens(anchors);
+        sync_dflash_shortlist(rank.stream);
         const std::size_t b    = drafting.size();
         const std::size_t kk   = options.draft_tokens;
         const auto w           = static_cast<std::int32_t>(verify_width);
@@ -5273,6 +5510,7 @@ struct Executor::Impl {
                 dflash2_context(runs, feature_rows.p, static_cast<std::int32_t>(w));
             }
         }
+        for (const Committed& c : committed) { note_dflash_tokens(c.tokens); }
         if (mtp) { mtp_catch_up(committed); }
     }
 
