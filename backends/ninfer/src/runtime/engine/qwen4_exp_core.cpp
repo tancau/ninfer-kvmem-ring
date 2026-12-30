@@ -234,6 +234,144 @@ std::uint32_t propose_series(const models::qwen3_5::Frontend& frontend,
     return k >= std::min<std::uint32_t>(cap, 4) ? k : 0;
 }
 
+// Layout series drafter (the wider-series idea from Basalt): finds a trailing repeated token
+// layout of stride S where the last three blocks agree and proposes the next block. Constant
+// columns repeat, and fixed-width decimal fields spelled as per-digit tokens advance by their
+// common step (including zero-padded fields); at least one field must advance. Target verification
+// keeps output unchanged, so a false proposal only costs a draft.
+constexpr int kLayoutMaxStride = 256;
+constexpr int kLayoutMaxCycle = 4;
+constexpr int kLayoutMaxWindow = 1024;
+
+std::uint32_t propose_layout_series(const std::array<TokenId, 10>& digit_tokens,
+                                    std::span<const TokenId> ledger, std::uint32_t cap,
+                                    TokenId* out) {
+    if (cap < 4 || ledger.size() < 6 || out == nullptr) { return 0; }
+    const int end = static_cast<int>(ledger.size());
+    const int n =
+        std::min<int>(end, kLayoutMaxWindow);
+    const int w0 = end - n;
+    const int max_stride = std::min(n / 3, kLayoutMaxStride);
+    const auto digit_value = [&](TokenId token) -> int {
+        for (int d = 0; d < 10; ++d) {
+            if (digit_tokens[static_cast<std::size_t>(d)] == token) { return d; }
+        }
+        return -1;
+    };
+    // Most prose/code rounds have no adjacent digit pair near the tail; skip the stride scan cheaply.
+    {
+        bool adjacent_digits = false;
+        for (int at = std::max(w0 + 1, end - 128); at < end; ++at) {
+            if (digit_value(ledger[std::size_t(at - 1)]) >= 0 &&
+                digit_value(ledger[std::size_t(at)]) >= 0) {
+                adjacent_digits = true;
+                break;
+            }
+        }
+        if (!adjacent_digits) { return 0; }
+    }
+    for (int stride = 2; stride <= max_stride; ++stride) {
+        // A new field can shift the entire layout by a token; reject strides whose last two tokens
+        // do not repeat first (O(1), so prose/code with a stray digit do not scan the window).
+        if (ledger[std::size_t(end - 1)] != ledger[std::size_t(end - 1 - stride)] &&
+            ledger[std::size_t(end - 2)] != ledger[std::size_t(end - 2 - stride)]) {
+            continue;
+        }
+        int changes = 0;
+        for (int i = 1; i <= stride; ++i) {
+            const TokenId a = ledger[std::size_t(end - i)];
+            const TokenId b = ledger[std::size_t(end - i - stride)];
+            const TokenId c = ledger[std::size_t(end - i - 2 * stride)];
+            if (a == b && a == c) { continue; }
+            if (++changes > stride / 2) { break; }
+        }
+        if (changes > stride / 2) { continue; }
+        int k          = 0;
+        bool advanced  = false;
+        while (k < static_cast<int>(cap)) {
+            const int phase = k % stride;
+            const int ci    = end - stride + phase;
+            bool emitted    = false;
+            if (digit_value(ledger[std::size_t(ci)]) >= 0) {
+                int first = ci;
+                while (first > w0 && digit_value(ledger[std::size_t(first - 1)]) >= 0) { --first; }
+                int last = ci + 1;
+                while (last < end && digit_value(ledger[std::size_t(last)]) >= 0) { ++last; }
+                const int width = last - first;
+                if (width >= 1 && width <= 9 && last < end &&
+                    first - 2 * stride - 1 >= w0) {
+                    bool ok = true;
+                    std::int64_t value[3] = {0, 0, 0};
+                    for (int row = 0; row < 3 && ok; ++row) {
+                        const int r = first - row * stride;
+                        if (r - 1 < w0 || r + width >= end ||
+                            digit_value(ledger[std::size_t(r - 1)]) >= 0 ||
+                            digit_value(ledger[std::size_t(r + width)]) >= 0) {
+                            ok = false;
+                            break;
+                        }
+                        for (int i = 0; i < width; ++i) {
+                            const int d = digit_value(ledger[std::size_t(r + i)]);
+                            if (d < 0) {
+                                ok = false;
+                                break;
+                            }
+                            value[row] = value[row] * 10 + d;
+                        }
+                    }
+                    if (ok) {
+                        const std::int64_t step = value[0] - value[1];
+                        if (step != 0 && step == value[1] - value[2]) {
+                            const std::int64_t next = value[0] + step;
+                            if (next >= 0) {
+                                std::string text = std::to_string(next);
+                                if (static_cast<int>(text.size()) < width) {
+                                    text.insert(0, std::size_t(width) - text.size(), '0');
+                                }
+                                if (static_cast<int>(text.size()) == width) {
+                                    const int count =
+                                        std::min(static_cast<int>(cap) - k, last - ci);
+                                    for (int i = 0; i < count; ++i) {
+                                        const int off = (ci - first) + i;
+                                        const int d =
+                                            text[static_cast<std::size_t>(off)] - '0';
+                                        out[k + i] = digit_tokens[static_cast<std::size_t>(d)];
+                                    }
+                                    k += count;
+                                    advanced = true;
+                                    emitted  = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (emitted) { continue; }
+            int id = -1;
+            for (int cycle = 1; cycle <= kLayoutMaxCycle && id < 0; ++cycle) {
+                const int count = std::max(3, 2 * cycle);
+                if (count * stride > n) { break; }
+                bool same = true;
+                for (int j = cycle; j < count; ++j) {
+                    if (ledger[std::size_t(ci - j * stride)] !=
+                        ledger[std::size_t(ci + (cycle - j) * stride)]) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    const int idx = (k / stride % cycle) + 1 - cycle;
+                    id = ledger[std::size_t(ci + idx * stride)];
+                }
+            }
+            if (id < 0) { break; }
+            out[k++] = id;
+        }
+        if (k >= static_cast<int>(std::min<std::uint32_t>(cap, 4)) && advanced) { return k; }
+    }
+    return 0;
+}
+
 // Requests fail alone on their own errors; anything else may have left the device in an unknown
 // state, so it fails the Engine.
 bool request_error(const std::exception_ptr& error) {
@@ -2774,6 +2912,10 @@ struct Qwen4ExpCore::Impl {
                 if (series_drafting) {
                     found = propose_series(instance.frontend, series_digits, series_newline, ledger,
                                            steps, all_drafts.data() + j * drafts);
+                    if (found == 0) {
+                        found = propose_layout_series(series_digits, ledger, steps,
+                                                      all_drafts.data() + j * drafts);
+                    }
                 }
                 if (found == 0 && lookup_ngram != 0) {
                     found = runtime::lookup_draft(ledger, lookup_ngram, steps,
