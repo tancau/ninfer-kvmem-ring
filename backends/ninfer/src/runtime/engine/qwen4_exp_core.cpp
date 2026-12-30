@@ -8,6 +8,7 @@
 #include "core/startup.h"
 
 #include <cstdlib>
+#include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen4_exp/ngram_component.h"
@@ -132,6 +133,107 @@ bool media_prefix_complete(const models::qwen3_5::PreparedPromptData& prompt, st
     return true;
 }
 
+// Numeric-line series drafter (the arithmetic-series idea from Basalt): a trailing run of lines
+// that are decimal integers in per-digit tokens, separated by newlines, whose last complete values
+// advance by a constant step. It proposes the following numbers' digit and newline tokens up to
+// `cap`. Qwen4 spells integers as one token per digit, so carries and width changes are generated
+// from the values, not from a fixed token layout. The target verifies every proposal; a false
+// proposal only costs a wasted draft, never output correctness.
+constexpr int kSeriesMinLines = 3;
+constexpr int kSeriesMaxScan = 128;
+
+std::uint32_t propose_series(const models::qwen3_5::Frontend& frontend,
+                             const std::array<TokenId, 10>& digit_tokens, TokenId newline_token,
+                             std::span<const TokenId> ledger, std::uint32_t cap, TokenId* out) {
+    if (cap < 4 || ledger.size() < 6 || out == nullptr || newline_token == 0) { return 0; }
+    std::vector<TokenId> tail;
+    tail.reserve(kSeriesMaxScan);
+    int newlines = 0;
+    for (std::size_t at = ledger.size(); at > 0 && tail.size() < kSeriesMaxScan; --at) {
+        const TokenId token = ledger[at - 1];
+        if (token == newline_token) {
+            tail.push_back(token);
+            if (++newlines >= 4) { break; }
+            continue;
+        }
+        const std::string text = frontend.token_bytes(token);
+        if (text.size() == 1 && text[0] >= '0' && text[0] <= '9') {
+            tail.push_back(token);
+            continue;
+        }
+        break;
+    }
+    if (tail.empty()) { return 0; }
+    std::reverse(tail.begin(), tail.end());
+    std::vector<std::string> lines;
+    std::string partial;
+    std::string current;
+    for (const TokenId token : tail) {
+        if (token == newline_token) {
+            if (current.empty()) {
+                lines.clear();
+                continue;
+            }
+            lines.push_back(current);
+            current.clear();
+            continue;
+        }
+        const std::string text = frontend.token_bytes(token);
+        if (text.size() != 1 || text[0] < '0' || text[0] > '9') { return 0; }
+        current.push_back(text[0]);
+    }
+    partial = current;
+    if (lines.size() < kSeriesMinLines) { return 0; }
+    auto parse = [](const std::string& text, std::int64_t& value) -> bool {
+        if (text.empty() || text.size() > 9 || (text.size() > 1 && text[0] == '0')) { return false; }
+        value = 0;
+        for (const char ch : text) {
+            if (ch < '0' || ch > '9') { return false; }
+            value = value * 10 + (ch - '0');
+        }
+        return true;
+    };
+    std::int64_t values[3] = {0, 0, 0};
+    const std::size_t base   = lines.size() - kSeriesMinLines;
+    for (int i = 0; i < kSeriesMinLines; ++i) {
+        if (!parse(lines[base + std::size_t(i)], values[i])) { return 0; }
+    }
+    const std::int64_t step = values[2] - values[1];
+    if (step != values[1] - values[0]) { return 0; }
+    if (!partial.empty()) {
+        if (partial.size() > 9 || (partial.size() > 1 && partial[0] == '0')) { return 0; }
+    }
+    std::int64_t next = values[2] + step;
+    std::uint32_t k = 0;
+    std::string text;
+    std::size_t skip = 0;
+    bool first      = true;
+    while (k < cap) {
+        if (next < 0 || next > 999999999) { break; }
+        text = std::to_string(next);
+        if (first) {
+            first = false;
+            if (!partial.empty()) {
+                if (partial.size() > text.size() ||
+                    text.compare(0, partial.size(), partial) != 0) {
+                    return 0;
+                }
+                skip = partial.size();
+                partial.clear();
+            }
+        } else {
+            skip = 0;
+        }
+        for (std::size_t i = skip; i < text.size() && k < cap; ++i) {
+            out[k++] = digit_tokens[static_cast<std::size_t>(text[i] - '0')];
+        }
+        if (k >= cap) { break; }
+        out[k++] = newline_token;
+        next += step;
+    }
+    return k >= std::min<std::uint32_t>(cap, 4) ? k : 0;
+}
+
 // Requests fail alone on their own errors; anything else may have left the device in an unknown
 // state, so it fails the Engine.
 bool request_error(const std::exception_ptr& error) {
@@ -202,6 +304,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     if (!speculative.draft_vocab.empty() && options.max_concurrency != 1) {
         throw std::invalid_argument("--draft-vocab supports one sequence (--max-concurrency 1)");
+    }
+    if (speculative.draft_series && !drafts) {
+        throw std::invalid_argument("--draft-series requires --spec dflash2 or --spec mtp");
     }
     if (!drafts && speculative.ngram_draft_tokens != 0) {
         throw std::invalid_argument("n-gram copy proposals are not available for "
@@ -600,6 +705,9 @@ struct Qwen4ExpCore::Impl {
     const bool reuse_prefixes;
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    std::array<TokenId, 10> series_digits{}; // Qwen4 single-digit token ids; 0 if series drafting is off
+    TokenId series_newline = 0;              // Qwen4 newline token id
+    bool series_drafting = false;
     const DiagnosticObserver diagnostics;
     // With --adaptive-mtp, the steps a round drafts and verifies: from one draft, since each draft
     // is a step of the MTP block of its own here, up to `drafts`.
@@ -697,6 +805,26 @@ struct Qwen4ExpCore::Impl {
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
         cache_trace = std::getenv("Q4_CACHE_TRACE") != nullptr;
+        if (options.speculative.draft_series && drafts > 0) {
+            series_drafting = true;
+            for (int d = 0; d < 10; ++d) {
+                const std::string text(1, static_cast<char>('0' + d));
+                const auto ids = i.frontend.tokenize_text(text, false);
+                if (ids.size() != 1 || i.frontend.token_bytes(ids[0]) != text) {
+                    series_drafting = false;
+                    break;
+                }
+                series_digits[static_cast<std::size_t>(d)] = ids[0];
+            }
+            if (series_drafting) {
+                const auto newline = i.frontend.tokenize_text("\n", false);
+                if (newline.size() != 1 || i.frontend.token_bytes(newline[0]) != "\n") {
+                    series_drafting = false;
+                } else {
+                    series_newline = newline[0];
+                }
+            }
+        }
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
             mtp_controller->reset(drafts, 1);
@@ -2638,12 +2766,19 @@ struct Qwen4ExpCore::Impl {
         std::vector<char> looked_up(b, 0);
         std::size_t lookups = 0;
         std::uint32_t mtp_steps = 0;
-        if (lookup_ngram != 0) {
+        if (series_drafting || lookup_ngram != 0) {
             for (std::size_t j = 0; j < b; ++j) {
                 std::vector<TokenId>& ledger = slots[batch[j]->slot].fed;
                 ledger.push_back(anchors[j]);
-                const std::uint32_t found = runtime::lookup_draft(
-                    ledger, lookup_ngram, steps, all_drafts.data() + j * drafts);
+                std::uint32_t found = 0;
+                if (series_drafting) {
+                    found = propose_series(instance.frontend, series_digits, series_newline, ledger,
+                                           steps, all_drafts.data() + j * drafts);
+                }
+                if (found == 0 && lookup_ngram != 0) {
+                    found = runtime::lookup_draft(ledger, lookup_ngram, steps,
+                                                  all_drafts.data() + j * drafts);
+                }
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;

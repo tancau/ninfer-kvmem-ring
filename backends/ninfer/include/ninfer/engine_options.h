@@ -70,6 +70,9 @@ struct SpeculativeOptions {
     // Qwen4 DFlash2 only: token-id shortlist file for the proposer's head (see docs); empty keeps
     // the whole vocabulary. Greedy output is unchanged because the target verifies every draft.
     std::string draft_vocab;
+    // Qwen4: propose arithmetic numeric-line series (numbers in per-digit tokens, one per line)
+    // ahead of DFlash2/lookup drafts. Opt-in; every proposal is verified by the target.
+    bool draft_series = false;
     // The backend was left to the Engine (no --spec): a MoE model with host or disk experts whose
     // artifact carries its MTP block or assistant (Qwen3.8-Flash-Next, Gemma 4) drafts with it,
     // kAutomaticDraftTokens a round, since a verification window's routes share the layer's

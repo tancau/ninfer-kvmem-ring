@@ -416,6 +416,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --draft-vocab PATH           Qwen4 DFlash2: score only the listed token ids plus a\n"
            "                                1,024-token context ring for drafts (file: whitespace\n"
            "                                separated ids, # comments); greedy output unchanged\n"
+           "  --draft-series               Qwen4: propose arithmetic numeric-line series for drafts\n"
+           "                                (opt-in; target verification keeps output unchanged)\n"
            "  --lm-head-draft               draft with the optimized proposal head, which\n"
            "                                the artifact must store (the default when it does)\n"
            "  --full-draft-head             draft with the full output head even when the\n"
@@ -1266,6 +1268,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
         if (arg == "--draft-vocab") {
             options.speculative.draft_vocab = require_value("--draft-vocab");
+            continue;
+        }
+        if (arg == "--draft-series") {
+            options.speculative.draft_series = true;
             continue;
         }
         if (arg == "--ngram-draft-tokens") {
