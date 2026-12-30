@@ -3071,3 +3071,13 @@ detector 能找到任意重复 token 布局中的固定宽度十进制字段（�
 state 膨胀。
 
 提交 `ed7375de3`（`perf(qwen4): verify series drafts up to 16 columns`）。
+
+
+干净重编版本 `0.12.0-rtx3090+ssd-fork-20261130-161-g3931783f8`（提交 `3931783f8`）。
+
+上线验证（2026-12-30 23:59）：
+- 8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-161-g3931783f8`；8092 无占用；
+- 启动：DFlash2 6 drafts；state 1033 MiB、workspace 510 MiB、expert cache 4077 MiB、
+  runtime 1.51 GiB、free 788.0 MiB；
+- 生产媒体后缀：首轮 `Red`，第二轮 `Blue`（`cache_n=916`）；工作树干净。
