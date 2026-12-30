@@ -2815,3 +2815,11 @@ prev=`148-gf4766b2ad` → staged=`150-g4149147e2`）：
 
 提交 `4149147e2`（`perf(qwen4): stage IQ2/IQ3 MoE up rows in shared memory`），
 干净重编版本 `0.12.0-rtx3090+ssd-fork-20261130-150-g4149147e2`。
+
+上线验证（2026-12-30 18:31）：
+- 8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-150-g4149147e2`；8092 无占用；
+- 启动日志：draft vocabulary 38386 listed + 1024 context rows；DFlash2 6 drafts；state 1033 MiB、
+  workspace 502 MiB、expert cache 4221 MiB、runtime 1.50 GiB、free 784.6 MiB；
+- 生产媒体后缀：首轮 `Red`（`...The color is red.Red`），第二轮 `Blue`
+  （`...one word: Blue.Blue`），第二轮 `cache_n=916`；工作树干净。
