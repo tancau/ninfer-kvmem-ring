@@ -2771,3 +2771,47 @@ count 可再提升而 prose2/code 不变。
 `--draft-series` 生产配置。干净重编 HEAD `f4766b2ad` 版本
 `0.12.0-rtx3090+ssd-fork-20261130-148-gf4766b2ad`，生产 8080/8081/8082 已恢复 HTTP 200、
 媒体 Red/Blue 正常（`cache_n=916`）、8092 空闲，工作树干净。
+
+## 阶段 52：MoE verify 上行核行级共享内存加载扩展到全部主流 IQ2/IQ3 专家量化（2026-12-30，已上线）
+
+动机（nsys 全量 kernel 统计，8092 生产同参，5 个短请求 27.9s GPU 时间）：
+MoE up 26.9% + down 26.7% = 53.6%，是当前最大热点；dense vec 18.3%、cuBLAS hyper GEMM 11.2%。
+up 核里最大单个 kernel 是 `moe_decode_up_kernel<IQ3_S(21), T=4, 2048>` 2.62s（9.4%），
+其次 IQ2_S/IQ2_XXS/IQ2_XS/IQ1_M/IQ1_S 等；阶段 44 的行级共享内存 staging 此前只对
+IQ3_XXS 生效（Heretic-v3 GSQ-RCO 混合量化中只占 up 的约 6%）。
+
+改动（`backends/ninfer/src/ops/linear/gguf/ggml_bridge_vec.cuh`）：
+- `moe_decode_up_kernel` 的 `kStageUp` 从 `type==IQ3_XXS && Hidden==2048` 扩展为
+  Hidden==2048 且 type 属于 IQ3_XXS / IQ3_S / IQ2_S / IQ2_XXS / IQ2_XS / IQ1_M / IQ1_S；
+  这些类型的 2048 宽行字节数都是 16 的整数倍（最大 IQ3_S 880B，16 warps × gate/up
+  两行 staging ≤ 28.2KB，连同 table/group 仍放得进 48KB 共享内存）；
+- 同一 warp 用合并 `uint4` 加载 gate/up 两行到共享内存，再按原 slice 顺序 decode/dot；
+  每列累加顺序不变，输出逐位一致；
+- 清理/否决的试验（均未保留）：routed verify `T=1`/`T=2` 分派（code 回退 0.9%/4.2%）、
+  shared Q8_0 up `T=8`（三项均略慢）、down 核行 staging（count/prose/code 回退约 10%，
+  共享内存/同步开销超过收益，已回退）。
+
+4 组交替 A/B（8092，生产同参 d6/f0.9/l8 + 双语短表 + `--draft-series`，
+prev=`148-gf4766b2ad` → staged=`150-g4149147e2`）：
+- count：205.52 → **215.68 tok/s（+4.9%）**，prev 205.82/205.43/205.41/205.40，
+  staged 216.53/215.65/215.02/215.53，SHA `82e6d06d` 一致；
+- prose2：93.63 → **96.07 tok/s（+2.6%）**，prev 93.84/93.58/93.58/93.53，
+  staged 96.04/96.07/96.10/96.06，SHA `871227a5` 一致；
+- code：96.88 → **104.35 tok/s（+7.7%）**，prev 97.02/96.82/96.78/96.89，
+  staged 104.21/104.42/104.37/104.39，SHA `2c39ad8b` 一致；
+- 显存不变：state 1033 MiB、workspace 502 MiB、expert cache 4221 MiB、runtime 1.50 GiB。
+
+完整质量门（`quality_heretic_dv.py` + 双语短表 + `SERIES=1`）与基线逐题一致：
+- GSM8K **98/100**（misses #12/#16）；
+- MMLU **86/100**（同样 14 错：#7/#10/#24/#27/#34/#37/#40/#47/#51/#62/#63/#69/#89/#92）；
+- HumanEval **29/30**（仅 HE/129 截断失败）。
+
+长上下文（新构建）：
+- TEXT 101,870：marker 正确，prefill **67.39s / 1511.7 tok/s**，decode **61.9**（51B 基线约 50.5）；
+- MEDIA 102,775：marker + `Red` 正确，prefill **68.80s / 1493.9 tok/s**，decode **72.7**
+  （51B 基线约 64.6）；
+- TOOL 109,977：正确返回 `tool_calls` 1 个 `lookup_entry({"entry_number":2450})`，
+  prefill 74.44s / 1477.4 tok/s，decode **52.1**（51B 基线约 45.3）。
+
+提交 `4149147e2`（`perf(qwen4): stage IQ2/IQ3 MoE up rows in shared memory`），
+干净重编版本 `0.12.0-rtx3090+ssd-fork-20261130-150-g4149147e2`。
