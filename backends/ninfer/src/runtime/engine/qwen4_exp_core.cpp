@@ -571,6 +571,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.max_context     = options.max_context;
     executor.sequences       = options.max_concurrency;
     executor.draft_tokens    = drafts ? speculative.draft_tokens : 0;
+    // A one-sequence series round may verify up to 16 columns (15 series drafts + anchor) while
+    // the DFlash2 proposer keeps its own 6-draft block.
+    if (speculative.draft_series && drafts && options.max_concurrency == 1 &&
+        speculative.draft_tokens < 15) {
+        executor.draft_extra_tokens = 15 - speculative.draft_tokens;
+    }
     executor.dflash2         = dflash2;
     executor.draft_min_p     = speculative.draft_min_p;
     executor.draft_vocab     = speculative.draft_vocab;
@@ -583,7 +589,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // A chunk also holds a verification of every sequence at once.
     const std::uint32_t requested_chunk = options.prefill_chunk ? options.prefill_chunk : 1024;
     executor.prefill_chunk   = std::max(std::clamp<std::uint32_t>(requested_chunk, 64, 4096),
-                                        (executor.draft_tokens + 1) * executor.sequences);
+                                        (executor.draft_tokens + 1 + executor.draft_extra_tokens) *
+                                            executor.sequences);
     executor.ngram           = std::move(ngram);
     executor.ngram_read      = std::move(ngram_read);
     executor.expert_cache_bytes =
@@ -842,6 +849,8 @@ struct Qwen4ExpCore::Impl {
     const bool structured_output;
     const bool reuse_prefixes;
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
+    // Most drafts a round may verify: the model drafter's, plus the series extra columns.
+    std::uint32_t round_drafts = 0;
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     std::array<TokenId, 10> series_digits{}; // Qwen4 single-digit token ids; 0 if series drafting is off
     TokenId series_newline = 0;              // Qwen4 newline token id
@@ -963,6 +972,9 @@ struct Qwen4ExpCore::Impl {
                 }
             }
         }
+        round_drafts = series_drafting
+                           ? drafts + i.executor->options().draft_extra_tokens
+                           : drafts;
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
             mtp_controller->reset(drafts, 1);
@@ -970,7 +982,7 @@ struct Qwen4ExpCore::Impl {
         RankBinding bind(device, i.executor->head_rank());
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
-        const std::size_t width = std::size_t(drafts) + 1;
+        const std::size_t width = std::size_t(round_drafts) + 1;
         { // Tool constraints need the same per-column masks as JSON output.
             token_mask = DeviceBuffer(rows * width * mask_words() * sizeof(std::uint32_t));
             host_mask  = std::make_unique<PinnedHostBuffer>(rows * width * mask_words() *
@@ -1010,12 +1022,12 @@ struct Qwen4ExpCore::Impl {
             workspace =
                 std::max(workspace, ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(
                                         static_cast<std::int32_t>(domain), 1,
-                                        static_cast<std::int32_t>(drafts), 1,
+                                        static_cast<std::int32_t>(round_drafts), 1,
                                         static_cast<std::int32_t>(rows)));
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
-            spec_drafts   = plane(drafts);
+            spec_drafts   = plane(round_drafts);
             spec_targets  = plane(width);
             spec_licensed = plane(width);
             spec_extents  = plane(1);
@@ -1024,7 +1036,7 @@ struct Qwen4ExpCore::Impl {
             spec_accepted = plane(1);
             spec_anchors  = plane(1);
             counts_backup = DeviceBuffer(rows * domain * sizeof(std::int32_t));
-            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (drafts + width + 4) *
+            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (round_drafts + width + 4) *
                                                                sizeof(std::int32_t));
         }
         sample_workspace                 = std::make_unique<WorkspaceArena>(workspace);
@@ -1882,8 +1894,8 @@ struct Qwen4ExpCore::Impl {
                 instance.executor->options().dflash2 ? SpeculativeBackend::DFlash2
                                                      : SpeculativeBackend::Mtp;
             r.speculative.enabled      = true;
-            r.speculative.draft_window = drafts;
-            r.speculative.accepted_per_position.assign(drafts, 0);
+            r.speculative.draft_window = round_drafts;
+            r.speculative.accepted_per_position.assign(round_drafts, 0);
             if (mtp_controller) {
                 r.speculative.adaptive = true;
                 r.speculative.rounds_per_window.assign(drafts, 0);
@@ -2687,7 +2699,7 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] bool speculates(const Request& r) const {
         return drafts > 0 && r.feed.size() == 1 &&
                instance.executor->can_draft(r.slot) &&
-               r.position + drafts + 1 <= max_context &&
+               r.position + round_drafts + 1 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
@@ -2893,7 +2905,11 @@ struct Qwen4ExpCore::Impl {
             steps = std::clamp<std::uint32_t>(
                 mtp_controller->select(signals, available, room, cohort), 1, drafts);
         }
-        std::vector<TokenId> all_drafts(b * drafts);
+        std::vector<TokenId> all_drafts(b * round_drafts);
+        for (std::size_t j = 0; j < b; ++j) {
+            std::fill_n(all_drafts.begin() + std::ptrdiff_t(j * round_drafts), round_drafts,
+                        anchors[j]);
+        }
         std::vector<std::uint32_t> draft_extents(b, steps);
         // Context lookup (--lookup-ngram N): a row whose last N tokens, its anchor last, appeared
         // earlier in its sequence proposes what followed then, in place of the MTP block's guess,
@@ -2906,20 +2922,26 @@ struct Qwen4ExpCore::Impl {
         std::uint32_t mtp_steps = 0;
         if (series_drafting || lookup_ngram != 0) {
             for (std::size_t j = 0; j < b; ++j) {
-                std::vector<TokenId>& ledger = slots[batch[j]->slot].fed;
+                Slot& slot                   = slots[batch[j]->slot];
+                std::vector<TokenId>& ledger = slot.fed;
                 ledger.push_back(anchors[j]);
                 std::uint32_t found = 0;
                 if (series_drafting) {
+                    const std::uint32_t room =
+                        max_context > batch[j]->position + 1
+                            ? max_context - batch[j]->position - 1
+                            : 0;
+                    const std::uint32_t cap = std::min(round_drafts, room);
                     found = propose_series(instance.frontend, series_digits, series_newline, ledger,
-                                           steps, all_drafts.data() + j * drafts);
+                                           cap, all_drafts.data() + j * round_drafts);
                     if (found == 0) {
-                        found = propose_layout_series(series_digits, ledger, steps,
-                                                      all_drafts.data() + j * drafts);
+                        found = propose_layout_series(series_digits, ledger, cap,
+                                                      all_drafts.data() + j * round_drafts);
                     }
                 }
                 if (found == 0 && lookup_ngram != 0) {
                     found = runtime::lookup_draft(ledger, lookup_ngram, steps,
-                                                  all_drafts.data() + j * drafts);
+                                                  all_drafts.data() + j * round_drafts);
                 }
                 ledger.pop_back();
                 if (found != 0) {
@@ -2943,7 +2965,7 @@ struct Qwen4ExpCore::Impl {
             for (std::size_t j = 0, m = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
                 std::copy_n(mtp_drafts.begin() + std::ptrdiff_t(m * drafts), drafts,
-                            all_drafts.begin() + std::ptrdiff_t(j * drafts));
+                            all_drafts.begin() + std::ptrdiff_t(j * round_drafts));
                 draft_extents[j] = mtp_extents[m++];
             }
         }
@@ -2953,8 +2975,9 @@ struct Qwen4ExpCore::Impl {
         std::vector<TokenId> proposed;
         proposed.reserve(b * k);
         for (std::size_t j = 0; j < b; ++j) {
-            proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * drafts),
-                            all_drafts.begin() + std::ptrdiff_t(j * drafts + k));
+            proposed.insert(proposed.end(),
+                            all_drafts.begin() + std::ptrdiff_t(j * round_drafts),
+                            all_drafts.begin() + std::ptrdiff_t(j * round_drafts + k));
         }
         std::vector<TokenId> tokens;
         for (std::size_t j = 0; j < b; ++j) {

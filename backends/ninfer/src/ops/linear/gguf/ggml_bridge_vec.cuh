@@ -960,7 +960,7 @@ void moe_launch_fused(const MoeVecArgs& args, int max_active, int chunk, cudaStr
 // transposed. Every row's arithmetic is moe_kernel's, so the sums are bit for bit those of the
 // separate kernels.
 
-inline constexpr int kDecodeTokens = 8;
+inline constexpr int kDecodeTokens = 16;
 
 // q8_1 of n columns of k BF16 values (16-byte aligned) into shared planes: quantize_vector_kernel's
 // numbers, bit for bit. A thread takes eight consecutive values, four threads a 32-value group, and
@@ -1628,7 +1628,8 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
 // expert-major kernel reads their rows once for all of them.)
 inline constexpr int kDownWarps = 8;
 inline constexpr int kDownGroup = 4;
-inline constexpr int kDownSlots = kDecodeTokens * 10;
+// The rows kernel runs for a single-token decode, whose slots are the top-k routes (up to 16).
+inline constexpr int kDownRowsSlots = 16;
 
 template <ggml_type type, int T, int Width>
 __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(MoeDecodeDownArgs p) {
@@ -1638,8 +1639,8 @@ __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(M
     constexpr int kRows     = 2;
     constexpr int kWidth    = Width;
     constexpr int slices    = kWidth / 32;
-    __shared__ MoeDecodeRecord records[kDownSlots];
-    __shared__ const std::uint8_t* bases[kDownSlots];
+    __shared__ MoeDecodeRecord records[kDownRowsSlots];
+    __shared__ const std::uint8_t* bases[kDownRowsSlots];
     __shared__ __align__(16) std::uint32_t table[kTable];
     for (int i = threadIdx.x; i < p.slots * int(sizeof(MoeDecodeRecord) / 4); i += blockDim.x) {
         reinterpret_cast<int*>(records)[i] = reinterpret_cast<const int*>(p.records)[i];
@@ -1759,8 +1760,8 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
 
 template <ggml_type type, int T, int Width>
 void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
-    if (T == 1 && args.tokens == 1 && args.records != nullptr && args.y == nullptr) {
-        if (args.slots > kDownSlots) { throw std::invalid_argument("gguf moe decode: too many slots"); }
+    if (T == 1 && args.tokens == 1 && args.records != nullptr && args.y == nullptr &&
+        args.slots <= kDownRowsSlots) {
         const int per_block = kDownWarps * 2;
         moe_decode_down_rows_kernel<type, T, Width>
             <<<(args.rows + per_block - 1) / per_block, kDownWarps * 32, 0, stream>>>(args);

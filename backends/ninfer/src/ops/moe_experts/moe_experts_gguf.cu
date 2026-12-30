@@ -2,9 +2,9 @@
 // include/ninfer/ops/moe_experts.h). The router's pairs are grouped by expert on the device; the
 // gate/up products then run once per active expert over all of its tokens, the down products
 // accumulate weighted into a fixed-point plane, and the shared expert takes the same path as a
-// one-expert bank that every token selects. Up to eight tokens run the vector kernel's MoE form
-// (ops/linear/gguf); wider calls over device-resident banks run all three projections through the
-// integer tensor-core matrix kernel over the routed pairs, where the block type has one.
+// one-expert bank that every token selects. Up to sixteen tokens run the vector kernel's MoE
+// form (ops/linear/gguf); wider calls over device-resident banks run all three projections through
+// the integer tensor-core matrix kernel over the routed pairs, where the block type has one.
 #include "ninfer/ops/moe_experts.h"
 
 #include "core/device.h"
@@ -33,7 +33,7 @@ struct Geometry {
 };
 constexpr int kMaxExperts = 512;
 // Wider calls over device-resident banks take the matrix kernel.
-constexpr int kVectorTokens = 8;
+constexpr int kVectorTokens = 16;
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("moe_experts_gguf: ") + message); }
@@ -250,7 +250,7 @@ __global__ void shared_routing_kernel(std::int32_t* __restrict__ base, int token
     if (int(threadIdx.x) < tokens) { sorted[threadIdx.x] = int(threadIdx.x); }
 }
 
-// run_bank's vector path for the shared expert of up to eight tokens, weighted into `fixed`.
+// run_bank's vector path for the shared expert of up to sixteen tokens, weighted into `fixed`.
 // Its allocations stay in the caller's scope: the work may still run on a side stream after the
 // call returns.
 void run_shared_vector(const float* shared_weights, const void* activation, std::int32_t tokens,

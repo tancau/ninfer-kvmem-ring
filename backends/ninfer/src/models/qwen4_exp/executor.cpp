@@ -68,7 +68,10 @@ namespace {
 
 constexpr std::int32_t kAlign = 256;
 // Calls wider than this run their experts through the matrix kernel, from device memory.
-constexpr std::int32_t kVectorTokens = 8;
+constexpr std::int32_t kVectorTokens = 16;
+// Verification graphs are captured up to the historical 8-column width; wider series
+// verifications run eagerly.
+constexpr std::int32_t kVerifyGraphTokens = 8;
 // Requests at or past kExpertTierLongContext use the longer-context expert tier pace (fewer
 // swaps per pass): long-context verify reads many uncached experts across PCIe, and extra
 // side-stream swap copies contend with those reads. Below that, requests shorter than
@@ -947,7 +950,11 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp: the DFlash2 drafter runs on one device, "
                                             "not over pipeline stages");
             }
-            verify_width = options.draft_tokens + 1;
+            verify_width = options.draft_tokens + 1 + options.draft_extra_tokens;
+            if (options.draft_extra_tokens > 0 && verify_width > 16) {
+                throw std::invalid_argument(
+                    "qwen4_exp: extra draft columns widen verification past 16 tokens");
+            }
             if (verify_width * options.sequences > options.prefill_chunk) {
                 throw std::invalid_argument(
                     "qwen4_exp: the prefill chunk must hold a verification of every sequence, (" +
@@ -963,13 +970,15 @@ struct Executor::Impl {
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
         if (options.kv_gather) {
             // The pool holds every block one call of up to stream_width queries reads; the paged
-            // KV it gathers from stays in device memory.
-            stream_width = std::max<std::uint32_t>(verify_width, 1);
+            // KV it gathers from stays in device memory. Wide series verifications read the
+            // staging copy instead of growing this pool and shrinking the expert cache.
+            stream_width = std::max<std::uint32_t>(verify_width - options.draft_extra_tokens, 1);
             stream_slots = static_cast<std::uint32_t>(
                 ops::kv_stream_minimum_slots(static_cast<std::int32_t>(stream_width)));
         } else if (options.kv_resident != 0) {
             // A decode, verification or MTP call reads at most this many queries' blocks at once.
-            const std::uint32_t width = std::max<std::uint32_t>(verify_width, 1);
+            const std::uint32_t width =
+                std::max<std::uint32_t>(verify_width - options.draft_extra_tokens, 1);
             const std::uint32_t slots = std::max<std::uint32_t>(
                 (options.kv_resident + ops::kKvStreamPageTokens - 1) / ops::kKvStreamPageTokens,
                 std::uint32_t(ops::kv_stream_minimum_slots(std::int32_t(width))));
@@ -1474,7 +1483,7 @@ struct Executor::Impl {
                                         *dflash2_operands, *model.dflash2_config(),
                                         config.hidden_size, config.vocab_size,
                                         static_cast<std::int32_t>(options.sequences),
-                                        static_cast<std::int32_t>(verify_width),
+                                        static_cast<std::int32_t>(options.draft_tokens + 1),
                                         static_cast<std::int32_t>(planned_feature_columns()),
                                         options.max_context,
                                         projection_workspace(dflash2_head, masks)));
@@ -1909,7 +1918,7 @@ struct Executor::Impl {
         if (table && options.ngram_read.residency != NgramResidency::Ram) {
             draft_prefetch = std::make_unique<NgramDraftPrefetch>(
                 device.rank(head), *table, ngram, config.eos_token_id, config.vocab_size,
-                options.sequences, options.draft_tokens);
+                options.sequences, options.draft_tokens + options.draft_extra_tokens);
             ngram_prefetch_tokens = DeviceBuffer(2 * std::uint64_t(options.sequences) *
                                                   verify_width * sizeof(std::int32_t));
         }
@@ -3655,9 +3664,13 @@ struct Executor::Impl {
                            branch_origin == nullptr && !media_sequence;
         // A verification with the n-gram table stages rows per pass; its captured handshake does
         // not replay safely, so those passes stay eager.
+        // A verification wider than the KV stream pool reads a staging copy with a per-call
+        // position-dependent size, which a captured graph would freeze; those run eagerly.
         const bool verify_graph = options.cuda_graphs && verifying && parts.size() == 1 &&
-                                  host_free && t <= kVectorTokens && branch_origin == nullptr &&
-                                  !media_sequence;
+                                  host_free && t <= kVerifyGraphTokens &&
+                                  (stream_slots == 0 ||
+                                   t <= static_cast<std::int32_t>(stream_width)) &&
+                                  branch_origin == nullptr && !media_sequence;
         if (misses) { misses->keep_alive(); }
         if (graph && first.decode.empty() && first.decode_steps++ > 0) { capture_decode(first); }
         auto* verification = verify_graph ? &first.verify.at(std::size_t(t)) : nullptr;
@@ -4529,8 +4542,9 @@ struct Executor::Impl {
             if (options.cuda_graphs && can_draft(sequence) && fits(verify_width + 1)) {
                 warm_round();
                 SequenceState& state = sequences.at(sequence);
+                const std::uint32_t context_width = std::min<std::uint32_t>(verify_width, 8);
                 for (int pass = 0; pass < 2; ++pass) {
-                    for (std::uint32_t count = 1; count <= verify_width; ++count) {
+                    for (std::uint32_t count = 1; count <= context_width; ++count) {
                         if (!fits(count)) { break; }
                         const ContextRun run{&state, 0, std::int32_t(count), state.position};
                         dflash2_context(std::span(&run, 1), nullptr, 0);
@@ -4760,7 +4774,9 @@ struct Executor::Impl {
         sync_dflash_shortlist(rank.stream);
         const std::size_t b    = drafting.size();
         const std::size_t kk   = options.draft_tokens;
-        const auto w           = static_cast<std::int32_t>(verify_width);
+        // The proposal width is the drafter's own block (draft_tokens + 1); extra verification
+        // columns only widen the target's verification, not this proposal.
+        const auto w           = static_cast<std::int32_t>(options.draft_tokens + 1);
         const std::size_t r    = io_region(options.sequences) / 4;
         std::int32_t* host     = dflash2_stage();
         for (std::size_t j = 0; j < b; ++j) {
@@ -5493,7 +5509,15 @@ struct Executor::Impl {
                                 c.position});
             }
             if (runs.size() == 1) {
-                dflash2_context(runs, nullptr, 0);
+                // The DFlash2 context materialize kernel's sliding-window attention supports up
+                // to 8 query tokens; feed a wider series commit in chunks of at most 8.
+                const ContextRun run = runs.front();
+                for (std::int32_t off = 0; off < run.count; off += 8) {
+                    const ContextRun chunk{run.sequence, run.column + off,
+                                           std::min<std::int32_t>(8, run.count - off),
+                                           run.position + static_cast<std::uint32_t>(off)};
+                    dflash2_context(std::span(&chunk, 1), nullptr, 0);
+                }
             } else {
                 // Each sequence's kept columns as a row of the verification's width.
                 RankBinding bind(device, model.head_rank());

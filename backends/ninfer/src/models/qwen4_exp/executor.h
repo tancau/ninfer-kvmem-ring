@@ -76,6 +76,10 @@ struct ExecutorOptions {
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;
+    // Extra verification columns beyond draft_tokens + 1 that a non-model proposal (the engine's
+    // numeric-line/layout series draft) may fill; the executor plans verification, replay records
+    // and logits for draft_tokens + 1 + draft_extra_tokens columns.
+    std::uint32_t draft_extra_tokens = 0;
     // The drafts come from the DFlash2 drafter the model was loaded with (one masked block over
     // a context ring of the target's features) instead of the MTP block.
     bool dflash2 = false;

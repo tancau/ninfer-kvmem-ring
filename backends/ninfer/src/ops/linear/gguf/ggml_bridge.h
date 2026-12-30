@@ -233,7 +233,7 @@ struct MoeDecodeRecord {
     // pairs in ascending order and their tokens; n == 0 when the slot is negative in its set or
     // repeats an earlier slot's expert.
     std::int32_t expert = -1, n = 0, source = 0, reserved = 0;
-    std::int32_t pairs[8] = {}, columns[8] = {};
+    std::int32_t pairs[16] = {}, columns[16] = {};
 };
 struct MoeDecodePrepArgs {
     const __nv_bfloat16* m = nullptr; // BF16 [tokens][k]
