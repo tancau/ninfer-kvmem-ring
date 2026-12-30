@@ -2823,3 +2823,53 @@ prev=`148-gf4766b2ad` → staged=`150-g4149147e2`）：
   workspace 502 MiB、expert cache 4221 MiB、runtime 1.50 GiB、free 784.6 MiB；
 - 生产媒体后缀：首轮 `Red`（`...The color is red.Red`），第二轮 `Blue`
   （`...one word: Blue.Blue`），第二轮 `cache_n=916`；工作树干净。
+
+## 阶段 53：prepared MoE down 共享内存裁剪 + Q6_K 对齐字加载（2026-12-30，已上线）
+
+背景：阶段 52 后 nsys 统计中 MoE down 仍约占 26.7%（其中 IQ3_S 路由 down T=1 5.9%、
+T=4 5.3%、T=2 3.6%，Q8_0 shared down 7.3%），dense vec 18.3%（其中 Q6_K 约 1.86s/6.7%）。
+两项保持逐位一致的改动：
+
+1. `moe_decode_down_kernel` 增加编译期 `Prepared` 模板参数（`ggml_bridge_vec.cuh`）；
+   路由专家 decode 由 `decode_finish` 预先量化 middle（`p.qs != nullptr`），此前内核仍为
+   未准备路径静态分配 `qs/ds/qsum`（`kDecodeTokens*kWidth` 等约 5 KiB 共享内存），挤占
+   占用率（IQ3_S 6736→约 1616 B，7→8 blocks/SM；IQ2_S 13.3→8.2 KiB，3→5 blocks/SM）。
+   `Prepared=true` 特化不再分配这些共享数组；shared expert（Q8_0，`p.qs == nullptr`）仍走
+   `Prepared=false` 的共享量化路径；`moe_decode_down_chunk` 按 `args.qs` 分派。
+2. Q6_K 解码器改用对齐 32 位字加载 + `__funnelshift_r` 重组 4 字节（块 210 B 仅 2 字节对齐，
+   原先每 slice 用 32 次 16 位加载读 `ql/qh`）；数学与每个字的值逐位一致。
+   同时试过 Q8_0 解码器同样改法，count 持平（+0.02%）但 prose2/code 略降
+   （−0.09%/−0.29%），已回退不合入。
+
+4 组交替 A/B（8092，生产同参 d6/f0.9/l8 + 双语短表 + `--draft-series`，
+p52=`150-g4149147e2` → p53=`153-g9abece827`）：
+- count：215.80 → **223.28 tok/s（+3.5%）**，p52 215.43/216.01/215.75/216.03，
+  p53 223.00/223.27/223.74/223.12，SHA `82e6d06d` 一致；
+- prose2：96.03 → **96.75 tok/s（+0.7%）**，p52 96.13/95.98/96.03/95.99，
+  p53 96.85/96.65/96.75/96.75，SHA `871227a5` 一致；
+- code：104.31 → **106.36 tok/s（+2.0%）**，p52 104.50/104.23/104.31/104.21，
+  p53 106.52/106.28/106.31/106.35，SHA `2c39ad8b` 一致；
+- 显存不变：state 1033 MiB、workspace 502 MiB、expert cache 4221 MiB、runtime 1.50 GiB。
+
+完整质量门（`quality_heretic_dv.py` + 双语短表 + `SERIES=1`）与基线逐题一致：
+- GSM8K **98/100**（misses #12/#16）；
+- MMLU **86/100**（同样 14 错：#7/#10/#24/#27/#34/#37/#40/#47/#51/#62/#63/#69/#89/#92）；
+- HumanEval **29/30**（仅 HE/129 截断失败）。
+
+长上下文（新构建）：
+- TEXT 101,870：marker 正确，prefill **67.40s / 1511.3 tok/s**，decode 57.1（26-token
+  短样本，与 61.9 为同一档波动）；
+- MEDIA 102,775：marker + `Red` 正确，prefill **68.87s / 1475.5 tok/s**，decode **73.6**；
+- TOOL 109,977：正确返回 `lookup_entry({"entry_number":2450})`，prefill 74.43s / 1477.6 tok/s，
+  decode **52.3**；prefill 与阶段 52 持平。
+
+提交 `9abece827`（`perf(qwen4): trim prepared MoE down shared memory and vectorize Q6_K decode`），
+干净重编版本 `0.12.0-rtx3090+ssd-fork-20261130-153-g9abece827`。
+
+上线验证（2026-12-30 19:53）：
+- 8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-153-g9abece827`；8092 无占用；
+- 启动：draft vocabulary 38386 listed + 1024 context rows；DFlash2 6 drafts；state 1033 MiB、
+  workspace 502 MiB、expert cache 4221 MiB、runtime 1.50 GiB、free 784.4 MiB；
+- 生产媒体后缀：首轮 `Red`（`...The color is red.Red`），第二轮 `Blue`
+  （`...one word: Blue.Blue`），第二轮 `cache_n=916`；工作树干净。
