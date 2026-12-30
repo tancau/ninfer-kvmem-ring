@@ -2742,3 +2742,32 @@ revision `a31d2884817f3a887bf3df014d9ac4106a287b18`，Apache-2.0）：
   state 1033 MiB、workspace 502 MiB、expert cache 4221 MiB、runtime 1.50 GiB、free 767.9 MiB；
 - 生产媒体后缀：首轮 `Red`（`The color is red.Red`），第二轮 `Blue`（`...one word: Blue.Blue`），
   第二轮 `cache_n=1850`；8092 空闲，工作树干净。
+
+## 阶段 51C：series 专属 7 drafts（验证宽 8）实验，否决（2026-12-30，未合入）
+
+假设：DFlash2 保持 6 drafts，只让 `--draft-series` 命中数字行时提出 7 drafts、用 8 列验证，
+count 可再提升而 prose2/code 不变。
+
+实现（临时，未提交，已回退）：
+- `ExecutorOptions::draft_extra_tokens`（executor.h），`verify_width = draft_tokens + 1 + extra`；
+  DFlash2 proposal 宽度固定回 `draft_tokens + 1`；NgramDraftPrefetch steps 随额外列扩展；
+- `qwen4_exp_core.cpp` 增加 `round_drafts = min(drafts + 1, 7)`，按 7 drafts / 8 列重排
+  `all_drafts`、`spec_drafts`、token mask / logprob / accept workspace、host staging 与
+  `accepted_per_position`，并限制尾部上下文 room；series 命中时 cap=7，lookup 仍为 6。
+
+4 组交替 A/B（8092，生产同参 d6/f0.9/l8 + 双语短表，series6 → series7）：
+- count：**206.13 → 211.81 tok/s（+2.8%）**，四轮 series7 为 211.61/211.89/212.10/211.66，
+  series6 为 204.65/206.87/206.76/206.25；输出 SHA 仍为 `82e6d06d`；
+- prose2：93.75 → 93.58（−0.18%，四轮全部略降）；code：97.07 → 96.66（−0.42%，四轮
+  全部略降）；SHA 均不变（`871227a5` / `2c39ad8b`）；
+- 内存：state 1033→1044 MiB、workspace 502→503 MiB（宽度 8 的 KV stream pool 等）、
+  expert cache 4221→4177 MiB；runtime 1.50→1.51 GiB。
+
+原因：7 drafts 把每轮平均输出从约 6.7 提到 7.45 token（+11%），但 8 列验证每轮成本也约
++10%（更多列路由到更多专家、KV pool/记录布局变宽），几乎抵消；相对 6-draft series 只剩
++2.8% count，且导致 prose2/code 轻微回退、显存余量下降。
+
+决策：不符合“prose2/code 不回退”合入门槛，**否决并回退**三个源文件；保留 51B 的 6-draft
+`--draft-series` 生产配置。干净重编 HEAD `f4766b2ad` 版本
+`0.12.0-rtx3090+ssd-fork-20261130-148-gf4766b2ad`，生产 8080/8081/8082 已恢复 HTTP 200、
+媒体 Red/Blue 正常（`cache_n=916`）、8092 空闲，工作树干净。
