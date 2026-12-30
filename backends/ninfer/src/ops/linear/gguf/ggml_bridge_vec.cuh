@@ -373,12 +373,27 @@ struct Decoder<GGML_TYPE_Q6_K> {
         s.f[1]               = d * float(sc[2 * q + 1]);
         const std::uint8_t* ql = b + 64 * h + 32 * (q & 1);
         const std::uint8_t* qh = b + 128 + 32 * h;
+        // The block is only 2-byte aligned, so its rows come from aligned 32-bit word loads
+        // shifted into place, like Q3_K's (same two possible skews for every word of a slice).
+        const auto al = reinterpret_cast<std::uintptr_t>(ql);
+        const auto ah = reinterpret_cast<std::uintptr_t>(qh);
+        const auto* wl = reinterpret_cast<const std::uint32_t*>(al & ~std::uintptr_t(3));
+        const auto* wh = reinterpret_cast<const std::uint32_t*>(ah & ~std::uintptr_t(3));
+        const unsigned sl = unsigned(al & 3) * 8;
+        const unsigned sh = unsigned(ah & 3) * 8;
+        std::uint32_t lp = wl[0], hp = wh[0];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const std::uint32_t v = ((u32_a2(ql + 4 * i) >> (4 * (q >> 1))) & 0x0F0F0F0Fu) |
-                                    (((u32_a2(qh + 4 * i) >> (2 * q)) << 4) & 0x30303030u);
+            const std::uint32_t ln = wl[i + 1];
+            const std::uint32_t hn = wh[i + 1];
+            const std::uint32_t l  = __funnelshift_r(lp, ln, sl);
+            const std::uint32_t hb = __funnelshift_r(hp, hn, sh);
+            const std::uint32_t v  = ((l >> (4 * (q >> 1))) & 0x0F0F0F0Fu) |
+                                    (((hb >> (2 * q)) << 4) & 0x30303030u);
             // v - 32 per byte, v in [0, 64): flip the high bits by whether v is below 32.
             s.w[i] = int(v ^ 0xE0E0E0E0u ^ ((v & 0x20202020u) * 6u));
+            lp     = ln;
+            hp     = hn;
         }
     }
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
@@ -1350,7 +1365,7 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
 // Block (x, y) takes kDecodeRowPasses passes of kVecWarps row pairs of slot y's down rows; every
 // pass and slice is unrolled with unconditional loads as in moe_decode_up, and a warp's two rows
 // share each input load.
-template <ggml_type type, int T, int Width>
+template <ggml_type type, int T, int Width, bool Prepared>
 __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
     using D                 = Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -1359,9 +1374,9 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
     constexpr int kWidth    = Width;
     constexpr int slices    = kWidth / 32;
     constexpr bool kT       = transposed<D>::value;
-    __shared__ __align__(16) std::int8_t qs[kDecodeTokens * kWidth];
-    __shared__ half2 ds[kDecodeTokens * (kWidth / QK8_1)];
-    __shared__ int qsum[kDecodeTokens * (kWidth / QK8_1)];
+    __shared__ __align__(16) std::int8_t qs[Prepared ? 1 : kDecodeTokens * kWidth];
+    __shared__ half2 ds[Prepared ? 1 : kDecodeTokens * (kWidth / QK8_1)];
+    __shared__ int qsum[Prepared ? 1 : kDecodeTokens * (kWidth / QK8_1)];
     __shared__ __align__(16) std::uint32_t table[kTable];
     __shared__ int pairs[kDecodeTokens], slots_of[kDecodeTokens], count, expert_shared, source;
     __shared__ bool last;
@@ -1401,12 +1416,16 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
         }
         // Prepared middles are read by pair where the up launches left them; else
         // this block quantizes its pairs' middles into shared memory.
-        const bool prepared = p.qs != nullptr;
-        if (!prepared) { decode_quantize<kT>(p.middle, kWidth, slots_of, n, kWidth, qs, ds, qsum); }
+        const bool prepared = Prepared || p.qs != nullptr;
+        if constexpr (!Prepared) {
+            if (!prepared) {
+                decode_quantize<kT>(p.middle, kWidth, slots_of, n, kWidth, qs, ds, qsum);
+            }
+        }
         __syncthreads();
-        const std::int8_t* q_base = prepared ? p.qs : qs;
-        const half2* d_base       = prepared ? p.ds : ds;
-        const int* s_base         = prepared ? p.qsum : qsum;
+        const std::int8_t* q_base = Prepared ? p.qs : (prepared ? p.qs : qs);
+        const half2* d_base       = Prepared ? p.ds : (prepared ? p.ds : ds);
+        const int* s_base         = Prepared ? p.qsum : (prepared ? p.qsum : qsum);
         const std::uint8_t* first =
             (source == 0 ? p.table_a : p.table_b)[expert_shared];
         const int warp                 = threadIdx.x >> 5;
@@ -1750,8 +1769,13 @@ void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
     }
     const int per_block = 2 * kVecWarps * kDecodeRowPasses;
     const int groups    = (args.rows + per_block - 1) / per_block;
-    moe_decode_down_kernel<type, T, Width>
-        <<<dim3(groups, args.slots, 1), kVecWarps * 32, 0, stream>>>(args);
+    if (args.qs != nullptr) {
+        moe_decode_down_kernel<type, T, Width, true>
+            <<<dim3(groups, args.slots, 1), kVecWarps * 32, 0, stream>>>(args);
+    } else {
+        moe_decode_down_kernel<type, T, Width, false>
+            <<<dim3(groups, args.slots, 1), kVecWarps * 32, 0, stream>>>(args);
+    }
     check(cudaGetLastError(), "moe decode down launch");
 }
 
