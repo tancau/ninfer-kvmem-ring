@@ -1093,7 +1093,11 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
     constexpr int slices      = k / 32;
     constexpr int kSliceIters = (slices + 31) / 32;
     constexpr bool kT         = transposed<D>::value;
-    constexpr bool kStageUp   = type == GGML_TYPE_IQ3_XXS && Hidden == 2048;
+    constexpr bool kStageUp =
+        Hidden == 2048 &&
+        (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
+         type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ1_M ||
+         type == GGML_TYPE_IQ1_S);
     constexpr int kStageRowBytes = kStageUp ? (k / D::kBlockElems) * D::kBlockBytes : 16;
     constexpr int kStageChunks   = kStageRowBytes / 16;
     // Unprepared: the call's columns (slots / per_token), quantized, and their slice sums, sized
@@ -1180,11 +1184,13 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
             }
         }
         if constexpr (kStageUp) {
-            // IQ3_XXS hidden 2048: each row is 784 bytes, exactly 49 aligned 16-byte vectors. A
-            // warp stages its gate and up rows for the pass into shared memory with coalesced
-            // vector loads, then decodes every lane's slice from shared memory; the sums and their
-            // order are identical to the direct path below.
-            static_assert(kStageRowBytes % 16 == 0 && kStageRowBytes / D::kBlockBytes == k / D::kBlockElems);
+            // IQ2/IQ3 quant types with 2048-wide hidden rows (row bytes a whole number of 16-byte
+            // vectors, at most 1024 B so the staged gate and up rows fit shared memory): a warp
+            // stages its gate and up rows for the pass with coalesced vector loads, then decodes
+            // every lane's slice from shared memory; the sums and their order are identical to
+            // the direct path below.
+            static_assert(!kStageUp || (kStageRowBytes % 16 == 0 &&
+                                        kStageRowBytes / D::kBlockBytes == k / D::kBlockElems));
             std::uint8_t* warp_stage =
                 reinterpret_cast<std::uint8_t*>(stage_buf) + warp * 2 * kStageRowBytes;
 #pragma unroll
