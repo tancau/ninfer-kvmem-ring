@@ -3022,3 +3022,52 @@ detector 能找到任意重复 token 布局中的固定宽度十进制字段（�
 - 启动：DFlash2 6 drafts；state 1033 MiB、workspace 502 MiB、expert cache 4221 MiB、
   runtime 1.50 GiB、free 791.2 MiB；
 - 生产媒体后缀：首轮 `Red`，第二轮 `Blue`（`cache_n=916`）；工作树干净。
+
+
+## 阶段 57：series 宽验证 16 列（2026-12-30，合入）
+
+按 56 的候选清单实现单序列 series 宽验证，生产参数不变，greedy 输出 SHA 与质量门保持：
+
+改动：
+- `executor.h` / `executor.cpp`：新增 `ExecutorOptions::draft_extra_tokens`；
+  `verify_width = draft_tokens + 1 + draft_extra_tokens`（上限 16）；DFlash2 proposer 保持
+  自身 6-draft 块（width 7），仅目标验证按实际提案宽度展开；`prefill_chunk` 下限按
+  `verify_width` 计算；DFlash2 context commit 超过 8 token 时分段 ≤8（16×2 heads 的
+  sliding-window attention 上限 8）。
+- `qwen4_exp_core.cpp`：`--draft-series` 且并发 1 时设置
+  `draft_extra_tokens = 15 - draft_tokens`，`round_drafts=15`；数字/固定布局 series 提案
+  上限从 drafter 宽度提高到 `min(round_drafts, room)`，lookup 仍按 drafter 宽度提案；
+  acceptance/sampling/mask/stats 缓冲按 `round_drafts` 扩容。
+- `ggml_bridge.h`、`ggml_bridge_vec.cuh`、`moe_experts_gguf.cu`：MoE 向量 decode 从 8 扩到
+  16 token（`kVectorTokens=16`、`kDecodeTokens=16`、`MoeDecodeRecord` pairs/columns[16]）；
+  单 token down rows 核的记录共享内存固定为 `kDownRowsSlots=16`（≤top-k），避免共享内存
+  膨胀；dense vec 1..8 列分派不变。
+- KV stream pool 宽度固定为 drafter 验证宽度（`verify_width - draft_extra_tokens` = 7）：
+  宽 series 轮读 staging 且保持 eager，不扩大 pool/state、不挤占 expert cache；验证 Graph
+  仅对 `t<=8` 且 `t<=stream_width`（或未使用 stream）捕获。曾尝试捕获 16 列验证 Graph，
+  夹具输出 SHA 不一致（Graph 固化了按捕获位置计算的 staging memcpy 尺寸），已撤回并加
+  条件保护。
+
+验证（8092，生产同参 d6/f0.9/l8 + 双语短表 + `--draft-series`；base=`158-g348794dc0`）：
+- 4 组交替 A/B（count / prose2 / code）：
+  - count 212.83 → **224.80 tok/s（+5.6%）**，4 轮均胜（+5.5/+4.8/+7.1/+4.0%）；
+  - prose2 94.30 → **94.49（+0.2%）**；
+  - code 102.21 → 101.48（−0.7%，4 轮方向混合，噪声范围内）；
+  - 输出 SHA 全部一致（`82e6d06d` / `871227a5` / `2c39ad8b`）。
+- 固定宽度 CSV 夹具（600 token）：base 159.52 / 165.06 → 新版 **165.17 / 172.39 tok/s
+  （+3.5% / +4.4%）**；SHA `c7a933d5979097a5` 一致；layout/lookup 草稿 486 提/456 接
+  （base 408/389），15 列/轮。
+- 完整质量门逐题与基线一致：GSM8K **98/100**（misses #12/#16）、MMLU **86/100**
+  （同样 14 错）、HumanEval **29/30**（仅 HE/129 截断失败）。
+
+长上下文（生产同参）：
+- TEXT 101,870：marker 正确，prefill 69.70s / 1461.6 tok/s，decode 49.7；
+- MEDIA 102,775：marker + `Red` 正确，prefill 70.45s / 1449.1 tok/s，decode 71.2；
+- TOOL 109,977：正确返回 `lookup_entry({"entry_number":2450})`，prefill 76.34s /
+  1440.7 tok/s（总 77.86s），decode 36.7。
+
+内存/启动：state 1033 MiB 不变，workspace 510 MiB（base 502，+8 MiB，来自 GDN/indexer/PLE
+宽记录布局），expert cache 仅随工作区减少同量；stream pool 宽度保持 7，不再出现 102 MiB
+state 膨胀。
+
+提交 `ed7375de3`（`perf(qwen4): verify series drafts up to 16 columns`）。
