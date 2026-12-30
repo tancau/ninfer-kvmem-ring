@@ -2978,3 +2978,47 @@ detector 能找到任意重复 token 布局中的固定宽度十进制字段（�
   workspace 502 MiB、expert cache 4176 MiB、runtime 1.50 GiB、free 768.0 MiB；
 - 生产媒体后缀：首轮 `Red`（`...The color is red.Red`），第二轮 `Blue`
   （`...one word: Blue.Blue`），第二轮 `cache_n=916`；工作树干净。
+
+## 阶段 56：Basalt SuffixDrafter 与 CPU/GPU 专家拆分复测（2026-12-30，全部否决）
+
+按 55 的借鉴清单继续做了两组真实 A/B，均未保留代码：
+
+### 56-1：Basalt SuffixDrafter（增量后缀索引，opt-in `--suffix-draft N`）
+按 `basalt-ref/src/spec/suffix_drafter.cpp` 移植简化版：双哈希表（末 3 token 与末 8 token，
+各 4 路最近位置）、按前缀增量 sync、最长后缀匹配、无全账本线性扫描；每槽懒分配、目标验证
+保持输出不变。4 个变体各 1 轮（8092，生产同参 + 双语短表 + series）：
+- base(p55)：count 222.31 / prose2 97.09 / code 105.91 tok/s；
+- suffix min-match 8：222.18 / 97.00 / 106.21（SHA 全一致，基本持平）；
+- suffix min-match 6：222.10 / 97.12 / 104.59（code −1.2%）；
+- suffix min-match 4：221.35 / 95.89 / 102.80（prose2/code 明显回退）。
+原因：Qwen4 的 `lookup-ngram 8` 在 prose/code 上命中后接受率已高（prose 39/48、code 44/72），
+低于 8 token 的后缀会产出较多错误草稿并抢占 DFlash2 的提案轮；8 token 的哈希索引只把线性
+扫描变快，命中和提案与 lookup 基本一致，标准短上下文无可测收益（长上下文 CPU 扫描开销本身
+占比 <0.1%）。结论：**否决并回退**，保留 `--lookup-ngram 8`。
+
+### 56-2：CPU/GPU 拆分缺失专家（`--expert-misses staged --expert-dma-share`）
+动机：llama.cpp MoE cache/KTransformers 用 CPU pool 计算部分 miss；本机 Ryzen 5 5600
+6 核 12 线程 AVX2。用 p55 二进制在生产同参下测：
+- base（mapped）：count 210.21 / prose2 91.72 / code 100.41 tok/s；
+- staged dma-share 1：207.12 / 87.52 / 97.49（−1.5/−4.6/−2.9%）；
+- staged dma-share auto：198.93 / 80.96 / 86.88（−5.4/−11.7/−13.5%）；
+- staged dma-share 0.5：201.87 / 83.13 / 91.84（−4.0/−9.4/−8.5%）。
+所有变体输出 SHA 一致；CPU 计算/PCIe staged 带宽不足以抵消与 cached GPU 专家的同步和抢占。
+结论：**否决**，保持 `--expert-misses mapped`。
+
+### 后续候选（未实施）
+- 宽验证 16/32 列需要 T=16/32 MoE decode 模板、executor replay/KV stream 宽度扩容及
+  DFlash2 commit 分段（sliding-window attention 上限 8 token），且 12GB host expert cache
+  下每层独热专家数会从约 50 涨到 110–160，属于独立大阶段；
+- dense/head int8 + hyper FP8、QSA/prompt 融合、DFlash2 batch 等需要改 converter/内核并过
+  质量门，留待后续。
+
+收口：源码恢复到阶段 55 HEAD `348794dc0`，干净重编版本
+`0.12.0-rtx3090+ssd-fork-20261130-158-g348794dc0`；未改生产参数；工作树干净。
+
+收口验证（2026-12-30 22:26）：
+- 8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-158-g348794dc0`；8092 无占用；
+- 启动：DFlash2 6 drafts；state 1033 MiB、workspace 502 MiB、expert cache 4221 MiB、
+  runtime 1.50 GiB、free 791.2 MiB；
+- 生产媒体后缀：首轮 `Red`，第二轮 `Blue`（`cache_n=916`）；工作树干净。
