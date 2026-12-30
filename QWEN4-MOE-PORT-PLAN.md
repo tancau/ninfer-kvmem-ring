@@ -2687,3 +2687,58 @@ revision `a31d2884817f3a887bf3df014d9ac4106a287b18`，Apache-2.0）：
 - 生产媒体后缀验证：首轮响应以 `Red` 结尾（`...The color is red.Red`），第二轮以 `Blue` 结尾
   （`...The answer should be one word: Blue.Blue`）；第二轮 `cache_n=916/1850`
   （private_turn_closure），媒体链路正常。工作树干净。
+
+## 阶段 51B：DFlash2 加宽否决 + 数字行序列草稿 `--draft-series`（2026-12-30，已上线）
+
+### 51B-1：DFlash2 窗口加宽复测（否决，保持 6 drafts）
+在 `qwen4_exp_core` 暂放宽 `draft_tokens<=15` 后，用 8092、双语短表、floor 0.9/lookup 8
+做 6/7/8/9 drafts 两组交替筛选：
+- d6：count 188.77、prose2 92.58、code 95.85 tok/s；
+- d7：count 186.70（−1.1%）、prose2 91.29（−1.4%）、code 94.02（−1.9%），state
+  1033→1044 MiB；虽 count 轮数 62→58、每轮接受 336/406，但验证宽度从 7 增至 8 列后
+  每轮耗时上升约 9%，净回退；
+- d8/d9：启动失败 `sliding_window_attention workspace: invalid envelope or token interval`
+  （现有验证/滑动窗口 workspace 只覆盖到 8 列）。已恢复原 `draft_tokens<=7` 限制，生产保持
+  DFlash2 6 drafts / floor 0.9 / lookup-ngram 8。
+
+### 51B-2：数字行算术序列草稿（opt-in `--draft-series`，通过）
+按 Basalt 的 series drafter 思路，新增 opt-in `--draft-series`：
+- `SpeculativeOptions::draft_series`（`engine_options.h`）、`--draft-series` 解析/帮助
+  （`serve_options.cpp`）、`qwen4_exp_core.cpp` 实现；
+- 启动时用 `Frontend::tokenize_text/token_bytes` 校验并缓存 Qwen4 的单数字 token（0..9）与
+  换行 token；运行时不依赖硬编码 id；
+- 每轮提案前扫描 `slot.fed` 尾部数字/换行（最多 128 token、最近 4 个换行），要求最后至少
+  3 个完整整数行构成等差数列（任意步长，含 0/负步长），然后按数值生成后续数字+换行 token
+  直到 `--draft-tokens` 上限；支持当前行只生成了一半数字（前缀校验）以及位数进位/宽度变化
+  （9→10、99→100 等）；
+- series 提案优先于 `--lookup-ngram` 与 DFlash2（该轮跳过 DFlash2 propose），未命中数字行时
+  自动回退调用链；目标模型 verify 逐 token 验证，错误提案只浪费草稿、不改变输出；统计暂计入
+  request log 的 `ngram_*` 提案字段（含 series）。
+- 编译与验证（8092，生产同参 d6/f0.9/l8 + 双语短表，4 组交替 base → `--draft-series`）：
+  - count：**193.19 → 208.97 tok/s（+8.2%）**，四轮 209.03/208.73/208.98/209.16 全部
+    稳定过 200；轮数 62→59，series 命中 53 轮、接受 313/318（98.4%）；content SHA 与基线
+    完全一致（`82e6d06d`）；
+  - prose2：94.24 → 94.26 tok/s（SHA `871227a5` 一致）；code：97.38 → 97.38
+    （SHA `2c39ad8b` 一致）；显存不变（state 1033 MiB、workspace 502 MiB、expert cache
+    4266 MiB、runtime 1.50 GiB）；
+  - 完整质量门（`quality_heretic_dv.py` + `DRAFT_VOCAB` + `SERIES=1`）：GSM8K **98/100**
+    （misses #12/#16）、MMLU **86/100**（同样 14 错）、HumanEval **29/30**（仅 HE/129
+    截断），与基线逐题一致；
+  - 长上下文：TEXT 101,870 marker 正确，prefill **66.93s / 1522.1 tok/s**、decode 50.5；
+    MEDIA 102,775 marker+`Red` 正确，prefill **67.87s / 1503.8 tok/s**、decode **64.6**；
+    TOOL 109,977 请求正确返回 `tool_calls` 1 个 `lookup_entry({"entry_number":2450})`，
+    prefill 73.94s/1487.5 tok/s、decode 45.3；
+  - 结论：通过并上线。
+
+提交 `d04814e80`（`perf(qwen4): add numeric-line series drafting for Qwen4`），干净重编版本
+`0.12.0-rtx3090+ssd-fork-20261130-147-gd04814e80`。
+
+上线（2026-12-30 14:43）：
+- `Start-Qwen4-Prod.ps1` 新增 `'--draft-series'`；备份
+  `Start-Qwen4-Prod.ps1.bak-series-20261230`；
+- 8082/8081/8080 全 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-147-gd04814e80`；进程命令行含 `--draft-series`；
+- 启动日志：draft vocabulary 38386 listed + 1024 context rows（63.2 MiB）；DFlash2 6 drafts；
+  state 1033 MiB、workspace 502 MiB、expert cache 4221 MiB、runtime 1.50 GiB、free 767.9 MiB；
+- 生产媒体后缀：首轮 `Red`（`The color is red.Red`），第二轮 `Blue`（`...one word: Blue.Blue`），
+  第二轮 `cache_n=1850`；8092 空闲，工作树干净。
