@@ -2873,3 +2873,54 @@ p52=`150-g4149147e2` → p53=`153-g9abece827`）：
   workspace 502 MiB、expert cache 4221 MiB、runtime 1.50 GiB、free 784.4 MiB；
 - 生产媒体后缀：首轮 `Red`（`...The color is red.Red`），第二轮 `Blue`
   （`...one word: Blue.Blue`），第二轮 `cache_n=916`；工作树干净。
+
+## 阶段 54：shared expert middle 在 up 核内一次量化（2026-12-30，已上线）
+
+背景：nsys 统计中 shared expert（40 层，Q8_0）down 核约 2.04s（7.3%），其 `run_shared`
+未设置 `down.qs`，每个 down 块（每层 64 个 row-group 块）都在共享内存里重复量化整段
+middle（tokens×512 值），64 倍冗余。
+
+改动（`moe_experts_gguf.cu`、`moe_experts.h`）：
+- `GgufMoeDecode` 增加 `shared_middles` workspace（`prepared_bytes(width, tokens)`，约 7 KiB），
+  decode workspace 预算同步计入；
+- `run_shared` 复用 `moe_decode_up_kernel` 已有的 middle 量化路径：给 shared up 传入
+  `middle_qs/middle_ds/middle_qsum`（指向 `shared_middles`）及按 shared_down 量化类型设置的
+  `middle_transposed`，由 up 的 16 个 row-group 块各自量化自己的 32 行组一次；
+- shared down 设置 `down.qs/ds/qsum`，走阶段 53 的 `Prepared=true` down 核，不再在每块内
+  量化 middle。数学与原路径逐位一致，输出 SHA 不变。
+- 试过让 shared up 改读 prepared inputs（避免输入重复量化）：只改中段（不预输入）时
+  count/prose2/code 全部不降；预输入版本 count 略低（+0.0~1% prose2 但 count 回退），不加。
+  另试过单独 launch 量化内核：每轮多 40 次 launch，count 回退约 1%，弃用。
+
+4 组交替 A/B（8092，生产同参 d6/f0.9/l8 + 双语短表 + `--draft-series`，
+p53=`153-g9abece827` → p54=`155-gf79c8545b`）：
+- count：222.76 → **223.03 tok/s（+0.1%）**，p53 222.68/223.17/223.08/222.11，
+  p54 223.14/224.17/222.03/222.78，SHA `82e6d06d` 一致；
+- prose2：96.73 → **97.59 tok/s（+0.9%）**，p53 96.93/96.76/96.69/96.56，
+  p54 97.62/97.69/97.45/97.59，SHA `871227a5` 一致；
+- code：106.23 → **106.62 tok/s（+0.4%）**，p53 106.47/106.38/105.89/106.17，
+  p54 106.71/106.79/106.19/106.80，SHA `2c39ad8b` 一致；
+- 显存不变：state 1033 MiB、workspace 502 MiB、expert cache 随空闲内存 auto 在
+  4130–4266 MiB 间波动、runtime 1.50 GiB。
+
+完整质量门（`quality_heretic_dv.py` + 双语短表 + `SERIES=1`）与基线逐题一致：
+- GSM8K **98/100**（misses #12/#16）；
+- MMLU **86/100**（同样 14 错：#7/#10/#24/#27/#34/#37/#40/#47/#51/#62/#63/#69/#89/#92）；
+- HumanEval **29/30**（仅 HE/129 截断失败）。
+
+长上下文（新构建）：
+- TEXT 101,870：marker 正确，prefill **67.78s / 1503.0 tok/s**，decode **64.0**；
+- MEDIA 102,775：marker + `Red` 正确，prefill **69.16s / 1474.6 tok/s**，decode **73.5**；
+- TOOL 109,977：正确返回 `lookup_entry({"entry_number":2450})`，prefill 76.31s / 1441.2 tok/s，
+  decode **49.7**（首跑 15.8 为瞬态低值，复跑恢复 49.7）；无回退。
+
+提交 `f79c8545b`（`perf(qwen4): quantize shared expert middle once in the up kernel`），
+干净重编版本 `0.12.0-rtx3090+ssd-fork-20261130-155-gf79c8545b`。
+
+上线验证（2026-12-30 21:07）：
+- 8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-155-gf79c8545b`；8092 无占用；
+- 启动：draft vocabulary 38386 listed + 1024 context rows；DFlash2 6 drafts；state 1033 MiB、
+  workspace 502 MiB、expert cache 4130 MiB、runtime 1.50 GiB、free 736.0 MiB；
+- 生产媒体后缀：首轮 `Red`（`...The color is red.Red`），第二轮 `Blue`
+  （`...one word: Blue.Blue`），第二轮 `cache_n=916`；工作树干净。
