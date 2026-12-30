@@ -2924,3 +2924,57 @@ p53=`153-g9abece827` → p54=`155-gf79c8545b`）：
   workspace 502 MiB、expert cache 4130 MiB、runtime 1.50 GiB、free 736.0 MiB；
 - 生产媒体后缀：首轮 `Red`（`...The color is red.Red`），第二轮 `Blue`
   （`...one word: Blue.Blue`），第二轮 `cache_n=916`；工作树干净。
+
+## 阶段 55：Basalt 风格固定宽度十进制字段 layout series 草稿（2026-12-30，已上线）
+
+背景：按“从其他引擎借鉴”的清单先落地 Basalt `suffix_drafter.cpp` 的 series 思路扩展。
+现有 `propose_series` 只识别“整行纯数字 + 换行”的数列（1..120 等）；Basalt 的 layout
+detector 能找到任意重复 token 布局中的固定宽度十进制字段（行内计数器、零填充编号、
+时间戳/表格字段等），并在保持 greedy 输出不变的前提下加速结构化输出。
+
+改动（`backends/ninfer/src/runtime/engine/qwen4_exp_core.cpp`）：
+- 新增 `propose_layout_series`：先保留原 `propose_series`（整行数字数列，支持进位/宽度变化），
+  未命中时扫描 `slot.fed` 尾部最多 1024 token：
+  - 尝试 stride 2..min(n/3,256)，要求尾块最近三个周期大致一致（不一致位置 ≤ stride/2）
+    且最后两个 token 至少一个重复（O(1) 预筛）；
+  - 常量/周期列（cycle 1..4）直接复制历史 token；连续数字列（1..9 位，支持零填充）
+    解析三行数值，步长非零且相等时按固定宽度生成下一字段（支持 9→10 等进位但保持宽度）；
+  - 至少有一个推进的数字字段才返回（避免纯周期文本误触发）；
+  - 前置 O(1) 门槛：尾部 128 token 内必须出现相邻数字 token 对，否则跳过 stride 扫描，
+    保证 prose/code 无数字布局时几乎零开销；
+  - 最多产出现在 `--draft-tokens`（6）个草稿，仍由目标模型逐 token 精确验证。
+- 其他引擎调研（未改代码）：Basalt Qwen4 `--spec 32` 宽验证需要目标 verify 宽度 16/32；
+  当前 DFlash2 的 sliding_window_attention 对 16×2 heads 最多 8 token
+  (`sliding_window_attention_max_tokens=8`)，且 MoE decode 的 `kVectorTokens=8`、dense
+  vec `columns 1..8`、executor replay/KV stream width 都需要重做；12GB host expert
+  cache 下宽验证还会让每层独热专家数从约 50 增到 160+，暂不贸然改大内核；已记录为
+  后续独立阶段候选。
+
+验证（8092，生产同参 d6/f0.9/l8 + 双语短表 + `--draft-series`，`p54`=`155-gf79c8545b`
+→ `p55`=`157-g144ab2c96`）：
+- 固定宽度 CSV 夹具（600 token，`item_0001 value=1001 status=ok` 递增，4 位零填充）：
+  p54 decode **128.61 / 133.85 tok/s**，新版 **157.46 / 166.43 / 160.89 / 172.06 tok/s
+  （约 +21–25%）**；内容 SHA `c7a933d5979097a5` 一致；新版 layout 草稿 408 proposed /
+  389 accepted（95.4%），p54 同夹具 lookup 210/42；
+- 标准 4 组交替 A/B（count/prose2/code）：count 213.52→**213.80 tok/s（+0.13%）**，
+  prose2 94.75→94.74（−0.01%），code 102.39→**102.62（+0.22%）**，SHA 全部一致
+  （`82e6d06d` / `871227a5` / `2c39ad8b`）；标准输出不触发 layout，仅保留微小预筛开销；
+- 完整质量门与基线逐题一致：GSM8K **98/100**（misses #12/#16）、MMLU **86/100**
+  （同样 14 错）、HumanEval **29/30**（仅 HE/129 截断失败）。
+
+提交 `144ab2c96`（`perf(qwen4): add fixed-width layout series drafting fallback`），
+干净重编版本 `0.12.0-rtx3090+ssd-fork-20261130-157-g144ab2c96`。
+
+长上下文：
+- TEXT 101,870：marker 正确，prefill 68.76s / 1481.5 tok/s，decode 56.0；
+- MEDIA 102,775：marker + `Red` 正确，prefill 69.10s / 1487.3 tok/s，decode 64.7；
+- TOOL 109,977：正确返回 `lookup_entry({"entry_number":2450})`，prefill 74.83s / 1469.6 tok/s，
+  decode 48.7。
+
+上线验证（2026-12-30 21:57）：
+- 8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-157-g144ab2c96`；8092 无占用；
+- 启动：draft vocabulary 38386 listed + 1024 context rows；DFlash2 6 drafts；state 1033 MiB、
+  workspace 502 MiB、expert cache 4176 MiB、runtime 1.50 GiB、free 768.0 MiB；
+- 生产媒体后缀：首轮 `Red`（`...The color is red.Red`），第二轮 `Blue`
+  （`...one word: Blue.Blue`），第二轮 `cache_n=916`；工作树干净。
