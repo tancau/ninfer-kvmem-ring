@@ -485,6 +485,7 @@ std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens, std::in
                                    tokens * g.top_k});
     (void)layout.alloc(DType::U8, {prepared_bytes(g.hidden, tokens)});
     (void)layout.alloc(DType::U8, {prepared_bytes(g.width, tokens * g.top_k)});
+    (void)layout.alloc(DType::U8, {prepared_bytes(g.width, tokens)});
     // A shared expert on the generic path: its activation, ids and the bank pass's workspace.
     (void)layout.alloc(DType::U8,
                        {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.hidden, tokens))});
@@ -514,7 +515,9 @@ void run_shared(const Tensor& m, const Tensor& shared, const GgufMoeWeights& ban
                           banks, workspace, out.fixed, stream);
         return;
     }
-    // The shared expert quantizes its inputs and middles itself: its block types may differ.
+    // The shared expert's up kernel quantizes its middle once per block row into the prepared
+    // planes its down kernel reads; the down kernel no longer quantizes the whole middle in every
+    // one of its blocks.
     gguf::MoeDecodeUpArgs shared_up;
     shared_up.m         = static_cast<const __nv_bfloat16*>(m.data);
     shared_up.k         = g.hidden;
@@ -525,6 +528,12 @@ void run_shared(const Tensor& m, const Tensor& shared, const GgufMoeWeights& ban
     shared_up.up        = table_of(banks.shared_up);
     shared_up.row_bytes = banks.shared_gate.row_bytes;
     shared_up.middle    = static_cast<__nv_bfloat16*>(out.shared_middle);
+    const Prepared shared_middles = prepared_at(out.shared_middles, g.width, tokens);
+    shared_up.middle_qs   = shared_middles.qs;
+    shared_up.middle_ds   = shared_middles.ds;
+    shared_up.middle_qsum = shared_middles.qsum;
+    shared_up.middle_transposed =
+        gguf::moe_decode_transposed(detail::gguf_type(banks.shared_down.format));
     gguf::moe_decode_up(detail::gguf_type(banks.shared_gate.format), shared_up, chunk, stream);
     gguf::MoeDecodeDownArgs down;
     down.k         = g.width;
@@ -535,6 +544,9 @@ void run_shared(const Tensor& m, const Tensor& shared, const GgufMoeWeights& ban
     down.table_a   = table_of(banks.shared_down);
     down.row_bytes = banks.shared_down.row_bytes;
     down.middle    = static_cast<const __nv_bfloat16*>(out.shared_middle);
+    down.qs        = shared_middles.qs;
+    down.ds        = shared_middles.ds;
+    down.qsum      = shared_middles.qsum;
     down.weights   = static_cast<const float*>(shared.data);
     down.fixed     = out.fixed;
     down.tokens    = tokens;
@@ -571,6 +583,7 @@ GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
                                               tokens * g.top_k}).data;
     out.inputs  = workspace.alloc(DType::U8, {prepared_bytes(g.hidden, tokens)}).data;
     out.middles = workspace.alloc(DType::U8, {prepared_bytes(g.width, tokens * g.top_k)}).data;
+    out.shared_middles = workspace.alloc(DType::U8, {prepared_bytes(g.width, tokens)}).data;
     const int chunk = decode_chunk(tokens);
     // Once for every block: the slots' pairs, the inputs quantized, the sum zeroed.
     const Prepared inputs = prepared_at(out.inputs, g.hidden, tokens);

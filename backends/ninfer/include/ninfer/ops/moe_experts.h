@@ -146,9 +146,10 @@ struct GgufMoeDecode {
     unsigned long long* fixed = nullptr; // [tokens][2560] and a completion counter
     // The call's preparation: every slot's pairs, the tokens' inputs and the pairs' middles
     // quantized once for all blocks.
-    void* records = nullptr;
-    void* inputs  = nullptr;
-    void* middles = nullptr;
+    void* records         = nullptr;
+    void* inputs          = nullptr;
+    void* middles         = nullptr;
+    void* shared_middles  = nullptr; // prepared q8 of shared_middle [tokens][width]
     cudaEvent_t join = nullptr; // the shared expert's side stream, when it ran on one
 };
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
