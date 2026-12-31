@@ -3081,3 +3081,55 @@ state 膨胀。
 - 启动：DFlash2 6 drafts；state 1033 MiB、workspace 510 MiB、expert cache 4077 MiB、
   runtime 1.51 GiB、free 788.0 MiB；
 - 生产媒体后缀：首轮 `Red`，第二轮 `Blue`（`cache_n=916`）；工作树干净。
+
+
+## 阶段 58：Qwen4 hyper-connection 窄 token 精确自定义内核（2026-12-31，已上线）
+
+背景：阶段 52 的 nsys 统计（5 个短请求 27.9s GPU 时间）中 hyper 相关路径约占 13%：
+cuBLAS `ampere_s16816gemm_bf16_64x64_ldg8_stages_64x5_tn` 6.2% +
+`cublasLt::splitKreduce` 0.5% + `cutlass_80_wmma_tensorop_s161616gemm_bf16_32x32_64x1` 4.9% +
+`hc_mix` 0.7% + `hc_norm` 0.6% + `hc_low` 0.3%；阶段 52–57 优化 MoE 后其占比更高。
+
+改动（`backends/ninfer/src/ops/hyper_connection/hyper_connection.cu`，仅
+Hidden=2048 / Lowrank=256 / Streams=4 且 tokens 2..16）：
+- 离线对拍确定 cuBLAS 12.4.5 在 RTX3060（sm86 / 28 SM）的具体算法：down
+  (m=256,k=8192) 采用 26 路连续 split-K（每片 5 个 64-K block，末片 3 个），片内
+  m16n8k16 顺序 K 累加，`splitKreduce` 按 slice 0..25 线性求和；up (m=8192,k=256)
+  采用 WMMA m16n16k16 顺序 K 累加。
+- 新增 `hc_down_partial_mma`（手动 mma.m16n8k16，16 行/warp × 26 片）写 partial；
+  `hc_down_reduce_low` 按 0..25 顺序求和并融合 `hc_low` 的 `/4` 与 SiLU→BF16，写入
+  16 列 padded low 缓冲（尾部清零）；`hc_up_mix_wmma` 每 block 4 warp 对应 4 stream，
+  WMMA m16n16k16 顺序 K，共享 4 KiB 累加 tile 后直接融合 `hc_mix`（同一 `sigmoid_f`、
+  FP32 求和顺序与 BF16 RN）写 mixed。
+- 快速路径仅在设备为 sm86 / 28 SM 且 `cublasGetVersion == 120405`（当前生产加载的
+  cublas64_12.dll）启用；其他设备、tokens=1（cuBLAS 会选另一内核）或 tokens>16
+  （prefill）回退原 cuBLAS 路径，延迟舍入与数学逐位不变。
+- `workspace_generic` 为 2..16 token 路径计入 partial（26×256×tokens FP32）与
+  padded16 low；prefill tokens>16 的 workspace 不变，启动内存 state 1033 MiB、
+  workspace 510 MiB 不增。
+
+离线对拍（随机 BF16，独立等价程序）：up WMMA vs cuBLAS 在 n=2..16 全部 0 diff；
+down 自定义 26×5-block 切片 vs cuBLAS 在 n=2..16 全部 0 diff（n=1 保留 fallback）。
+微基准 n=7：cublas up+mix 25.3→fused 19.2us（−24%）；cublas down+low 约 33–35→
+custom 约 27–30us。
+
+4 组交替 A/B（干净 GPU，8092 生产同参 d6/f0.9/l8 + 双语短表 + `--draft-series`，
+prev=阶段 57 源码构建）：
+- count 228.21 → 228.04 tok/s（−0.07%；prev 227.38/228.38/228.16/228.93，
+  hyper 226.00/227.58/229.76/228.81）；
+- prose2 96.17 → **98.06 tok/s（+1.97%）**，4 轮全部提升
+  （95.94/96.24/96.30/96.20 → 98.05/98.25/97.63/98.30）；
+- code 102.92 → **103.48 tok/s（+0.54%）**，中位 102.85→104.71（+1.81%）
+  （一轮 99.70 为异常低点）；
+- 输出 SHA 全部一致（`82e6d06d` / `871227a5` / `2c39ad8b`）。
+
+完整质量门逐题与基线一致：GSM8K **98/100**（misses #12/#16）、MMLU **86/100**
+（同样 14 错）、HumanEval **29/30**（仅 HE/129 截断失败）。
+
+长上下文（生产同参）：
+- TEXT 101,870：marker 正确，prefill 66.04s / 1542.5 tok/s，decode 65.8；
+- MEDIA 102,775：marker + `Red` 正确，prefill 66.62s / 1532.8 tok/s，decode 76.4；
+- TOOL 109,977：正确返回 `lookup_entry({"entry_number":2450})`，prefill 72.99s /
+  1506.7 tok/s（总 74.03s），decode 53.0。
+
+提交 `9d6f15402`（`perf(qwen4): replace narrow hyper GEMMs with exact custom kernels`）。
