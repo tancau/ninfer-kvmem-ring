@@ -3143,3 +3143,23 @@ prev=阶段 57 源码构建）：
 - 启动：DFlash2 6 drafts；state 1033 MiB、workspace 510 MiB、expert cache 4032 MiB、
   runtime 1.51 GiB、free 739.1 MiB；
 - 生产媒体后缀：首轮 `Red`，第二轮 `Blue`（`cache_n=916`）；工作树干净。
+
+
+## 阶段 59：dense 向量核行级 shared staging（2026-12-31，否决并回退）
+
+动机：阶段 52 的 profile 中 `gguf::detail::vec::kernel`（dense 投影向量核）占 18.3%（5.1s）。
+仿照阶段 52 有效的 MoE up staging，给 `vec::kernel` 增加 per-warp 行级 `uint4` 协作加载：
+当 `row_bytes % 16 == 0`、weight 16B 对齐且静态表 + 每 block 4 warp × 2 行 staging ≤ 40 KiB 时，
+warp 先把两行权重从 global 合并加载到动态 shared（再 `__syncwarp`），decode 改读 shared；
+其余回退原直读路径。
+
+2 轮交替 A/B（干净 GPU，8092 生产同参，prev=阶段 58 源码构建，SHA 三项全部一致）：
+- count 236.25 → 234.92 tok/s（−0.56%，prev 236.35/236.15，dense 234.62/235.22）；
+- prose2 101.00 → 97.56 tok/s（−3.4%，prev 101.02/100.97，dense 97.53/97.60）；
+- code 104.94 → 104.78 tok/s（−0.15%，prev 107.62/102.27，dense 104.57/104.99）。
+
+原因：dense 权重驻留设备显存，Q4_0/Q4_K/Q5_K/Q6_K 的 decoder 已经使用对齐 32 位字或
+`uint4` 加载，global 访存已基本合并；per-row staging 只是把同一行多搬一遍 shared 并占用
+动态 shared（每 block 最多 13.4 KiB），降低占用/增加指令，收益为负。阶段 52 的 staging
+收益来自 MoE/专家 IQ 类型的 host-mapped 读取需要合并加载。结论：**否决并回退**
+（`git checkout -- backends/ninfer/src/ops/linear/gguf/ggml_bridge_vec.cuh`）。
