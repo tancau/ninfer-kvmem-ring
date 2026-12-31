@@ -22,7 +22,9 @@
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <mma.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -842,6 +844,153 @@ void normalize(const Tensor& stack, const Tensor* y, const Tensor* previous_inje
 template <std::int32_t Hidden, std::int32_t Lowrank>
 std::size_t workspace_generic(std::int32_t tokens);
 
+// The Qwen4 hyper-connection geometry (2048/256, four streams) narrow-token path replaces the
+// cuBLAS down/up products and hc_low/hc_mix conversions with bit-exact kernels for 2..16 tokens.
+// The arithmetic follows cuBLAS 12.8 on the 28-SM sm86 target: the m=256/k=8192 product is
+// split into 26 contiguous five-K-block slices summed in slice order (splitKreduce), and both
+// products accumulate 16-wide K steps in one FP32 tensor-core accumulator per output tile.
+// Other devices keep the cuBLAS path, whose tiling and split-K schedule vary by device.
+bool fast_hyper_gemm_matched() {
+    static int cache[16] = {};
+    int device           = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    if (device < 0 || device >= 16) { return false; }
+    if (cache[device] == 0) {
+        cudaDeviceProp property{};
+        CUDA_CHECK(cudaGetDeviceProperties(&property, device));
+        int version       = 0;
+        const auto status = cublasGetVersion(blas_handle(), &version);
+        cache[device]     = status == CUBLAS_STATUS_SUCCESS && property.major == 8 &&
+                        property.minor == 6 && property.multiProcessorCount == 28 &&
+                        version == 120405
+                        ? 1
+                        : -1;
+    }
+    return cache[device] > 0;
+}
+
+constexpr int kFastHyperSplits = 26;
+
+// down_w [Lowrank][8192] row-major, normalized BF16 [tokens][8192] row-major (token columns),
+// partial [26][Lowrank][tokens] FP32 row-major per split. One warp per 16-row tile and slice.
+template <std::int32_t Lowrank, std::int32_t K>
+__global__ void __launch_bounds__(32) hc_down_partial_mma(
+    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
+    float* __restrict__ partial, int tokens) {
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int row0 = blockIdx.x * 16;
+    const int z    = blockIdx.y;
+    constexpr int kBlock  = 64;
+    constexpr int kBlocks = K / kBlock;
+    const int kb0 = z * 5;
+    const int kb1 = kb0 + 5 < kBlocks ? kb0 + 5 : kBlocks;
+    if (kb0 >= kb1) { return; }
+    const int ntiles = (tokens + 7) / 8;
+    float d[2][4]    = {};
+    const int r0 = row0 + g, r1 = row0 + g + 8;
+    for (int kb = kb0; kb < kb1; ++kb) {
+        for (int kk = 0; kk < kBlock; kk += 16) {
+            const int ka = kb * kBlock + kk + 2 * t;
+            const std::uint32_t a0 =
+                *reinterpret_cast<const std::uint32_t*>(a + std::size_t(r0) * K + ka);
+            const std::uint32_t a1 =
+                *reinterpret_cast<const std::uint32_t*>(a + std::size_t(r1) * K + ka);
+            const std::uint32_t a2 =
+                *reinterpret_cast<const std::uint32_t*>(a + std::size_t(r0) * K + ka + 8);
+            const std::uint32_t a3 =
+                *reinterpret_cast<const std::uint32_t*>(a + std::size_t(r1) * K + ka + 8);
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                if (nt >= ntiles) { break; }
+                const int col       = nt * 8 + g;
+                std::uint32_t b0 = 0, b1 = 0;
+                if (col < tokens) {
+                    b0 = *reinterpret_cast<const std::uint32_t*>(b + std::size_t(col) * K + ka);
+                    b1 = *reinterpret_cast<const std::uint32_t*>(b + std::size_t(col) * K + ka + 8);
+                }
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d[nt][0]), "+f"(d[nt][1]), "+f"(d[nt][2]), "+f"(d[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+    }
+    float* pz = partial + std::size_t(z) * Lowrank * tokens;
+    const int c0 = 2 * t;
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        if (nt >= ntiles) { break; }
+        const int col = nt * 8 + c0;
+        if (col < tokens) {
+            pz[std::size_t(r0) * tokens + col] = d[nt][0];
+            pz[std::size_t(r1) * tokens + col] = d[nt][2];
+        }
+        if (col + 1 < tokens) {
+            pz[std::size_t(r0) * tokens + col + 1] = d[nt][1];
+            pz[std::size_t(r1) * tokens + col + 1] = d[nt][3];
+        }
+    }
+}
+
+// Sum the 26 slices in order, convert with hc_low_kernel's arithmetic into the token-major
+// padded [16][Lowrank] buffer the fused up product reads, and zero the unused token columns.
+template <std::int32_t Lowrank>
+__global__ void hc_down_reduce_low(const float* __restrict__ partial,
+                                   __nv_bfloat16* __restrict__ low, int tokens) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= Lowrank * 16) { return; }
+    const int t = i / Lowrank, row = i % Lowrank;
+    if (t >= tokens) {
+        low[i] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+    float sum = 0.0f;
+    const float* base = partial + std::size_t(row) * tokens + t;
+    const int stride  = Lowrank * tokens;
+#pragma unroll
+    for (int z = 0; z < kFastHyperSplits; ++z) { sum += base[z * stride]; }
+    const float x = sum / kStreams;
+    low[i]        = __float2bfloat16_rn(x * sigmoid_f(x));
+}
+
+// up_w [8192][256] row-major, low BF16 [16][256] row-major, normalized FP32 [tokens][8192],
+// mixed BF16 [tokens][2048]. Four warps per block, one stream each, share the low fragment; the
+// four 16x16 FP32 accumulators feed the gated stream mix exactly as hc_mix_kernel.
+template <std::int32_t Hidden, std::int32_t Lowrank, std::int32_t Streams>
+__global__ void __launch_bounds__(128) hc_up_mix_wmma(
+    const __nv_bfloat16* __restrict__ up_w, const __nv_bfloat16* __restrict__ low,
+    const float* __restrict__ normalized, __nv_bfloat16* __restrict__ mixed, int tokens) {
+    using namespace nvcuda;
+    constexpr int kWidth = Streams * Hidden;
+    const int stream     = threadIdx.x >> 5;
+    const int d0         = blockIdx.x * 16;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+    for (int k0 = 0; k0 < Lowrank; k0 += 16) {
+        wmma::load_matrix_sync(fb, low + k0, Lowrank);
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+        wmma::load_matrix_sync(
+            fa, up_w + std::size_t(stream * Hidden + d0) * Lowrank + k0, Lowrank);
+        wmma::mma_sync(acc, fa, fb, acc);
+    }
+    __shared__ float tile[Streams][16][16];
+    wmma::store_matrix_sync(&tile[stream][0][0], acc, 16, wmma::mem_row_major);
+    __syncthreads();
+    for (int i = threadIdx.x; i < 16 * tokens; i += blockDim.x) {
+        const int t = i / 16, dl = i % 16;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < Streams; ++c) {
+            sum += sigmoid_f(tile[c][dl][t]) *
+                   normalized[(c * Hidden + d0 + dl) + t * kWidth];
+        }
+        mixed[d0 + dl + t * Hidden] = __float2bfloat16_rn(sum / Streams);
+    }
+}
+
 } // namespace
 
 std::size_t hyper_connection_read_workspace_bytes(std::int32_t streams, std::int32_t hidden,
@@ -1106,10 +1255,12 @@ void read_generic(const Tensor& stack, const Tensor* y, const Tensor* previous_i
                 "inject weights must be contiguous FP32 [4, tokens]");
     }
 
+    const bool fast = Hidden == 2048 && Lowrank == 256 && tokens >= 2 && tokens <= 16 &&
+                      fast_hyper_gemm_matched();
     auto scope             = workspace.scope();
     Tensor normalized      = workspace.alloc(DType::FP32, {kWidth, tokens});
     Tensor normalized_bf16 = workspace.alloc(DType::BF16, {kWidth, tokens});
-    Tensor low_bf16        = workspace.alloc(DType::BF16, {Lowrank, tokens});
+    Tensor low_bf16        = workspace.alloc(DType::BF16, {Lowrank, fast ? 16 : tokens});
     Tensor products        = workspace.alloc(DType::FP32, {kWidth, tokens});
     Tensor scratch         = workspace.alloc(DType::FP32, {kStreams, tokens});
     float* inject_out = inject_weights != nullptr ? static_cast<float*>(inject_weights->data)
@@ -1132,19 +1283,39 @@ void read_generic(const Tensor& stack, const Tensor* y, const Tensor* previous_i
                               static_cast<float*>(normalized.data),
                               static_cast<__nv_bfloat16*>(normalized_bf16.data), stream);
     auto* products_p = static_cast<float*>(products.data);
-    gemm_bf16(stream, Lowrank, tokens, kWidth, down_w,
-              static_cast<const __nv_bfloat16*>(normalized_bf16.data), products_p);
-    const std::int64_t low_count = std::int64_t(Lowrank) * tokens;
-    hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0, stream>>>(
-        products_p, static_cast<__nv_bfloat16*>(low_bf16.data), low_count);
-    CUDA_CHECK(cudaGetLastError());
-    gemm_bf16(stream, kWidth, tokens, Lowrank, up_w,
-              static_cast<const __nv_bfloat16*>(low_bf16.data), products_p);
-    const std::int64_t mixed_count = std::int64_t(Hidden) * tokens;
-    hc_mix_kernel<Hidden><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
-                            stream>>>(static_cast<const float*>(normalized.data), products_p,
-                                      static_cast<__nv_bfloat16*>(mixed.data), mixed_count);
-    CUDA_CHECK(cudaGetLastError());
+    if (fast) {
+        Tensor partials = workspace.alloc(DType::FP32, {kFastHyperSplits * Lowrank * tokens});
+        hc_down_partial_mma<Lowrank, kWidth><<<dim3(Lowrank / 16, kFastHyperSplits), 32, 0,
+                                               stream>>>(
+            down_w, static_cast<const __nv_bfloat16*>(normalized_bf16.data),
+            static_cast<float*>(partials.data), tokens);
+        CUDA_CHECK(cudaGetLastError());
+        hc_down_reduce_low<Lowrank><<<(Lowrank * 16 + 255) / 256, 256, 0, stream>>>(
+            static_cast<const float*>(partials.data),
+            static_cast<__nv_bfloat16*>(low_bf16.data), tokens);
+        CUDA_CHECK(cudaGetLastError());
+        hc_up_mix_wmma<Hidden, Lowrank, kStreams><<<Hidden / 16, kStreams * 32, 0, stream>>>(
+            up_w, static_cast<const __nv_bfloat16*>(low_bf16.data),
+            static_cast<const float*>(normalized.data),
+            static_cast<__nv_bfloat16*>(mixed.data), tokens);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        gemm_bf16(stream, Lowrank, tokens, kWidth, down_w,
+                  static_cast<const __nv_bfloat16*>(normalized_bf16.data), products_p);
+        const std::int64_t low_count = std::int64_t(Lowrank) * tokens;
+        hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
+                        stream>>>(products_p, static_cast<__nv_bfloat16*>(low_bf16.data),
+                                  low_count);
+        CUDA_CHECK(cudaGetLastError());
+        gemm_bf16(stream, kWidth, tokens, Lowrank, up_w,
+                  static_cast<const __nv_bfloat16*>(low_bf16.data), products_p);
+        const std::int64_t mixed_count = std::int64_t(Hidden) * tokens;
+        hc_mix_kernel<Hidden><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})),
+                                256, 0, stream>>>(
+            static_cast<const float*>(normalized.data), products_p,
+            static_cast<__nv_bfloat16*>(mixed.data), mixed_count);
+        CUDA_CHECK(cudaGetLastError());
+    }
     if (has_inject) {
         if (q8(weights.inject)) {
             // The FP32 GEMV keeps the Q8 product exact, as the 2560 fast path does.
@@ -1169,8 +1340,11 @@ std::size_t workspace_generic(std::int32_t tokens) {
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32, {kWidth, tokens});
     (void)layout.alloc(DType::BF16, {kWidth, tokens});
-    (void)layout.alloc(DType::BF16, {Lowrank, tokens});
+    (void)layout.alloc(DType::BF16, {Lowrank, std::max(tokens, 16)});
     (void)layout.alloc(DType::FP32, {kWidth, tokens});
+    if (tokens >= 2 && tokens <= 16) {
+        (void)layout.alloc(DType::FP32, {kFastHyperSplits * Lowrank * tokens});
+    }
     (void)layout.alloc(DType::FP32, {kStreams, tokens});
     // Q8_0 operands: down [Lowrank, Width], up [Width, Lowrank], inject [streams, Width].
     (void)layout.alloc(DType::BF16, {kWidth, Lowrank});
