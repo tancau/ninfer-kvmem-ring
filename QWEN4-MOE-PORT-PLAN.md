@@ -3133,3 +3133,13 @@ prev=阶段 57 源码构建）：
   1506.7 tok/s（总 74.03s），decode 53.0。
 
 提交 `9d6f15402`（`perf(qwen4): replace narrow hyper GEMMs with exact custom kernels`）。
+
+
+干净重编版本 `0.12.0-rtx3090+ssd-fork-20261130-164-g02e9668af`（提交 `02e9668af`）。
+
+上线验证（2026-12-31 12:15）：
+- 8082/8081/8080 全部 HTTP **200**，8082/8081 `/health` 版本一致
+  `0.12.0-rtx3090+ssd-fork-20261130-164-g02e9668af`；8092 无占用；
+- 启动：DFlash2 6 drafts；state 1033 MiB、workspace 510 MiB、expert cache 4032 MiB、
+  runtime 1.51 GiB、free 739.1 MiB；
+- 生产媒体后缀：首轮 `Red`，第二轮 `Blue`（`cache_n=916`）；工作树干净。
